@@ -1,0 +1,23 @@
+node_modules/
+docs/
+dist/
+dist.zip
+*.zip
+out/
+resources/ffmpeg/*.exe
+resources/ffmpeg/*.dll
+*.log
+.DS_Store
+electron-std*.txt
+_src.html
+bmd_thread.html
+*electron-log*
+electron-*.log
+rc*.log
+
+# build/run debug artifacts
+2160
+*_electron_stderr.txt
+elogout.txt
+elout.txt
+tmp_test_*.mp4

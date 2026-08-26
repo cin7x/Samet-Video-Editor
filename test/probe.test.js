@@ -1,0 +1,112 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { parseProbe } from '../ffmpeg/probe.js';
+
+const JSON_OUT = JSON.stringify({
+  streams: [
+    { codec_type: 'video', codec_name: 'h264', width: 1920, height: 1080, r_frame_rate: '30000/1001' }
+  ],
+  format: { duration: '12.345' }
+});
+
+test('parseProbe extracts codec/size/fps/duration', () => {
+  const r = parseProbe(JSON_OUT);
+  assert.equal(r.type, 'video');
+  assert.equal(r.codec, 'h264');
+  assert.equal(r.width, 1920);
+  assert.equal(r.height, 1080);
+  assert.ok(Math.abs(r.fps - 29.97) < 0.01);
+  assert.ok(Math.abs(r.durationSec - 12.345) < 0.001);
+});
+
+test('parseProbe audio-only JSON returns type:audio and does not throw', () => {
+  const audioJson = JSON.stringify({
+    streams: [{ codec_type: 'audio', codec_name: 'aac' }],
+    format: { duration: '5.0' }
+  });
+  const r = parseProbe(audioJson);
+  assert.equal(r.type, 'audio');
+  assert.equal(r.codec, 'aac');
+  assert.equal(r.width, 0);
+  assert.equal(r.height, 0);
+  assert.equal(r.fps, 0);
+  assert.ok(Math.abs(r.durationSec - 5.0) < 0.001);
+  assert.equal(r.hasAudio, true);
+});
+
+// width/height are what the picture actually IS on screen — every aspect calculation
+// (preview letterboxing, the crop overlay, the export canvas) depends on them. Two
+// stream properties make the coded dimensions lie, and both were measured on real files:
+//   * SAR: `testsrc 720x480 -vf setsar=32/27` probes as 720x480 / SAR 32:27 / DAR 16:9.
+//     The browser and ffmpeg both draw it 16:9; 720/480 is 3:2.
+//   * Display Matrix rotation: `-display_rotation 90` probes as 1920x1080 with
+//     side_data_list[].rotation = 90, and ffmpeg's autorotate hands the filter graph
+//     1080x1920 frames (verified: `-filter_complex "[0:v]null"` → 1080x1920).
+
+test('parseProbe: anamorphic SAR → width/height are the displayed size', () => {
+  const json = JSON.stringify({
+    streams: [{
+      codec_type: 'video', codec_name: 'h264', width: 720, height: 480,
+      sample_aspect_ratio: '32:27', display_aspect_ratio: '16:9', r_frame_rate: '30/1',
+    }],
+    format: { duration: '1.0' },
+  });
+  const r = parseProbe(json);
+  assert.equal(r.width, 853);          // 720 * 32/27 = 853.33 → 853 (DAR 16:9 of a 480 line)
+  assert.equal(r.height, 480);
+  assert.equal(r.codedWidth, 720);     // the muxer-level size is still available
+  assert.equal(r.codedHeight, 480);
+});
+
+test('parseProbe: 90° display matrix → width/height are swapped', () => {
+  const json = JSON.stringify({
+    streams: [{
+      codec_type: 'video', codec_name: 'h264', width: 1920, height: 1080,
+      sample_aspect_ratio: '1:1', r_frame_rate: '30/1',
+      side_data_list: [{ side_data_type: 'Display Matrix', rotation: 90 }],
+    }],
+    format: { duration: '1.0' },
+  });
+  const r = parseProbe(json);
+  assert.equal(r.width, 1080);
+  assert.equal(r.height, 1920);
+  assert.equal(r.codedWidth, 1920);
+  assert.equal(r.codedHeight, 1080);
+});
+
+test('parseProbe: 180° rotation does not swap', () => {
+  const json = JSON.stringify({
+    streams: [{
+      codec_type: 'video', codec_name: 'h264', width: 1920, height: 1080,
+      r_frame_rate: '30/1', side_data_list: [{ side_data_type: 'Display Matrix', rotation: 180 }],
+    }],
+    format: { duration: '1.0' },
+  });
+  const r = parseProbe(json);
+  assert.equal(r.width, 1920);
+  assert.equal(r.height, 1080);
+});
+
+test('parseProbe: square pixels / no side data → width/height unchanged', () => {
+  const r = parseProbe(JSON_OUT);
+  assert.equal(r.width, 1920);
+  assert.equal(r.height, 1080);
+  assert.equal(r.codedWidth, 1920);
+  assert.equal(r.codedHeight, 1080);
+});
+
+test('parseProbe: degenerate SAR ("0:1") is ignored', () => {
+  const json = JSON.stringify({
+    streams: [{ codec_type: 'video', codec_name: 'h264', width: 640, height: 360,
+      sample_aspect_ratio: '0:1', r_frame_rate: '30/1' }],
+    format: { duration: '1.0' },
+  });
+  const r = parseProbe(json);
+  assert.equal(r.width, 640);
+  assert.equal(r.height, 360);
+});
+
+test('parseProbe throws when no streams at all', () => {
+  const bad = JSON.stringify({ streams: [], format: {} });
+  assert.throws(() => parseProbe(bad));
+});

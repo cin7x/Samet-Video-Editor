@@ -1,0 +1,33 @@
+{
+  "name": "samet",
+  "version": "0.2.0",
+  "description": "Samet - lightweight low-CPU clip editor",
+  "license": "GPL-3.0-or-later",
+  "type": "module",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test",
+    "fetch-ffmpeg": "node scripts/fetch-ffmpeg.mjs",
+    "dist": "electron-builder"
+  },
+  "devDependencies": {
+    "electron": "^33.0.0",
+    "electron-builder": "^25.0.0"
+  },
+  "build": {
+    "appId": "com.samet.editor",
+    "productName": "Samet",
+    "files": ["main.js", "preload.cjs", "index.html", "icon.png", "src/**/*", "ffmpeg/**"],
+    "asar": true,
+    "asarUnpack": ["resources/ffmpeg/**"],
+    "extraResources": [{ "from": "resources/ffmpeg", "to": "app.asar.unpacked/resources/ffmpeg" }],
+    "win": { "target": "nsis", "icon": "build/icon.ico", "artifactName": "Samet-Setup-${version}.exe" },
+    "fileAssociations": [
+      { "ext": ["mp4", "mov", "mkv", "webm", "avi", "m4v"], "name": "Video", "role": "Editor" },
+      { "ext": ["png", "jpg", "jpeg", "gif", "webp", "bmp"], "name": "Görsel", "role": "Editor" },
+      { "ext": ["mp3", "wav", "aac", "m4a", "ogg", "flac"], "name": "Ses", "role": "Editor" }
+    ],
+    "nsis": { "oneClick": false, "allowToChangeInstallationDirectory": true, "perMachine": false, "installerIcon": "build/icon.ico", "uninstallerIcon": "build/icon.ico", "include": "build/installer.nsh" }
+  }
+}

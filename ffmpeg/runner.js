@@ -1,0 +1,81 @@
+import { spawn } from 'node:child_process';
+import { writeFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { _internal } from './command-builder.js';
+
+export function parseProgress(line, totalSec) {
+  if (line.trim() === 'progress=end') return 100;
+  const m = line.match(/^out_time_ms=(\d+)/);
+  if (!m) return null;
+  const sec = Number(m[1]) / 1_000_000;          // microseconds -> seconds
+  if (!totalSec) return null;
+  return Math.min(100, Math.round((sec / totalSec) * 100));
+}
+
+let current = null;
+let cancelled = false;
+
+// Reset the cancel latch at the start of each export job (call before the first
+// runFfmpeg). Without this, a cancel from a previous job would suppress the next one.
+export function resetCancel() { cancelled = false; }
+
+export function runFfmpeg(ffmpegPath, build, totalSec, onProgress) {
+  return new Promise((resolve) => {
+    let args = build.args;
+    let tmp = null;
+    if (build.mode === 'copy' && build.concatListContent) {
+      tmp = mkdtempSync(path.join(tmpdir(), 'samet-'));
+      const listPath = path.join(tmp, 'list.txt');
+      writeFileSync(listPath, build.concatListContent, 'utf8');
+      args = args.map((a) => (a === _internal.CONCAT_PLACEHOLDER ? listPath : a));
+    }
+    // Text-clip overlays: write each clip's text to a UTF-8 temp file and swap its token
+    // inside the filter_complex with the file path (forward slashes + escaped drive colon,
+    // as drawtext's option parser demands). textfile= keeps the text 100% literal.
+    if (build.textFiles && build.textFiles.length) {
+      tmp = tmp || mkdtempSync(path.join(tmpdir(), 'samet-'));
+      const subs = build.textFiles.map((tf, i) => {
+        const p = path.join(tmp, `t${i}.txt`);
+        writeFileSync(p, tf.content, 'utf8');
+        return { token: tf.token, esc: p.replace(/\\/g, '/').replace(/:/g, '\\:') };
+      });
+      args = args.map((a) => {
+        if (typeof a !== 'string') return a;
+        let s = a;
+        for (const { token, esc } of subs) s = s.split(token).join(esc);
+        return s;
+      });
+    }
+    const proc = spawn(ffmpegPath, args);
+    current = proc;
+    let stderr = '';
+    proc.stdout.on('data', (d) => {
+      for (const line of d.toString().split('\n')) {
+        const p = parseProgress(line, totalSec);
+        if (p != null && onProgress) onProgress(p);
+      }
+    });
+    proc.stderr.on('data', (d) => { stderr += d.toString(); if (stderr.length > 4000) stderr = stderr.slice(-4000); });
+    proc.on('close', (code) => {
+      if (tmp) rmSync(tmp, { recursive: true, force: true });
+      current = null;
+      // User-cancelled → report it so the orchestrator skips its retry/fallback chain
+      // (otherwise killing the GPU encoder just triggers a fresh CPU encode → "cancel
+      // doesn't cancel" + a second process the user can't see).
+      if (cancelled) { resolve({ ok: false, cancelled: true, error: 'İptal edildi' }); return; }
+      if (code === 0) resolve({ ok: true });
+      else resolve({ ok: false, error: stderr.slice(-800) });
+    });
+    proc.on('error', (e) => {
+      current = null;
+      if (cancelled) { resolve({ ok: false, cancelled: true, error: 'İptal edildi' }); return; }
+      resolve({ ok: false, error: e.message });
+    });
+  });
+}
+
+export function cancelExport() {
+  cancelled = true;
+  if (current) { try { current.kill('SIGKILL'); } catch (_) {} current = null; }
+}
