@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: file:; media-src 'self' file:; style-src 'self' 'unsafe-inline'" />
+  <title>Samet</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23101013'/%3E%3Ctext x='7.5' y='23' font-family='Arial,Helvetica,sans-serif' font-weight='900' font-size='19' fill='%23ffffff'%3ES%3C/text%3E%3Crect x='21' y='7' width='2.6' height='18' rx='1.2' fill='%238f7bf0'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="src/styles/aurora.css" />
+</head>
+<body>
+  <div id="app">
+    <header id="topbar">
+      <span id="brand" class="brand brand-cut">
+        <svg class="brand-cut-svg" viewBox="0 0 180 48" width="98" height="26" role="img" aria-label="Samet">
+          <text class="bc bc-left"  x="82" y="36" text-anchor="end">SA</text>
+          <rect class="bc-cut" x="84.5" y="8" width="3" height="32" rx="1.5"></rect>
+          <text class="bc bc-right" x="90" y="36" text-anchor="start">MET</text>
+        </svg>
+      </span>
+      <span class="tb-divider"></span>
+      <button id="btn-import" class="btn ghost">
+        <svg class="ico" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+          <path d="M12 15V3" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="m7 8 5-5 5 5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span class="btn-label">İçe aktar</span>
+      </button>
+      <button id="btn-open" class="btn ghost" title="Aç">
+        <svg class="ico" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+          <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+        </svg>
+        <span class="btn-label">Aç</span>
+      </button>
+      <button id="btn-save" class="btn ghost" title="Kaydet">
+        <svg class="ico" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+          <path d="M5 3h11l5 5v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+          <path d="M8 3v5h7M7.5 21v-6h9v6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+        </svg>
+        <span class="btn-label">Kaydet</span>
+        <span id="save-dot" class="save-dot" aria-hidden="true"></span>
+      </button>
+      <span class="spacer"></span>
+      <span id="gpu-badge" class="gpu-badge" title="Aktif video kodlayıcı"></span>
+      <span class="tb-divider"></span>
+      <button id="btn-export" class="btn primary">
+        <svg class="ico" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+          <path d="M12 3v12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="m7 10 5 5 5-5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span class="btn-label">Dışa aktar</span>
+      </button>
+    </header>
+    <main id="stage">
+      <aside id="mediabin"></aside>
+      <section id="preview-area"></section>
+      <aside id="panel"></aside>
+    </main>
+    <footer id="timeline"></footer>
+  </div>
+  <script type="module" src="src/renderer.js"></script>
+</body>
+</html>
