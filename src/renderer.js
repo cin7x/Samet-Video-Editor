@@ -11,6 +11,7 @@ import { resolveRemap } from './ui/shortcut-map.js';
 import { createShortcutsEditor } from './ui/shortcuts-editor.js';
 import { t, getLang, setLang } from './ui/i18n.js';
 import { serialize, deserialize } from './model/project-io.js';
+import { distinctSources, missingMediaMessage } from './model/media-check.js';
 import { createDropzone } from './ui/dropzone.js';
 import { createMediaBin } from './ui/mediabin.js';
 import { createContextMenu } from './ui/context-menu.js';
@@ -775,6 +776,29 @@ if (window.samet.onConfirmClose) {
     window.samet.closeChoice('cancel');
   });
 }
+/**
+ * Flag clips whose source file is not on this machine and tell the user once.
+ *
+ * A .samet carries absolute paths, so a project shared with someone else finds nothing.
+ * Left unchecked those clips draw as named but empty boxes and the first real signal is
+ * the export refusing to run — which is how one user came to blame a photo for it.
+ */
+async function markMissingMedia(loaded) {
+  const all = loaded.tracks.flatMap((tr) => tr.clips);
+  let missing = [];
+  try { missing = await window.samet.checkMedia(distinctSources(all)); } catch (_) { return; }
+  if (!missing.length) return;
+  const gone = new Set(missing);
+  all.forEach((c) => { c.missing = gone.has(c.sourcePath); });
+  refresh();
+  confirmModal({
+    title: t('Kaynak dosyalar eksik'),
+    tone: 'warn',
+    message: missingMediaMessage(missing)
+      + '\n\n' + t('Bu klipler zaman çizgisinde işaretlendi. Dosyaları aynı konuma koyduğunuzda proje eksiksiz açılır.'),
+  });
+}
+
 async function doOpen() {
   const r = await window.samet.openProject();
   if (!r || r.error) { if (r && r.error) alert(t('Açılamadı: ') + r.error); return; }
@@ -793,6 +817,7 @@ async function doOpen() {
         ensureFilmstrip(c.id, c.sourcePath, c.durationSec);
       }
     }));
+    markMissingMedia(loaded);
   } catch (e) { alert(t('Geçersiz .samet dosyası: ') + e.message); }
 }
 
@@ -943,6 +968,7 @@ async function tryRecover() {
       if (c.type === 'audio') ensureWaveform(c.id, c.sourcePath);
       else if (c.type !== 'image') ensureFilmstrip(c.id, c.sourcePath, c.durationSec);
     }));
+    markMissingMedia(loaded);   // a recovered project can point at media that has since moved
   } catch (_) { clearAutosave(); }
 }
 

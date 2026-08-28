@@ -903,17 +903,22 @@ export function createTimeline(container, handlers = {}) {
 
         const isAudio = clip.type === 'audio';
         const isDragging = clip.id === draggingClipId;
-        const clipEl = mkEl('div', 'tl2-clip' + (isSel ? ' tl2-clip-sel' : '') + (isAudio ? ' audio' : '') + (isDragging ? ' tl2-clip-dragging' : ''));
+        // A clip whose source file is not on this machine (a project opened elsewhere).
+        // Without the marker it draws as a named but empty box — the filmstrip ffmpeg
+        // fails silently — and the first real signal is the export refusing to run.
+        const isMissing = !!clip.missing;
+        const clipEl = mkEl('div', 'tl2-clip' + (isSel ? ' tl2-clip-sel' : '') + (isAudio ? ' audio' : '') + (isDragging ? ' tl2-clip-dragging' : '') + (isMissing ? ' tl2-clip-missing' : ''));
         clipEl.dataset.clipId = clip.id;
         clipEl.style.left = left + 'px';
         clipEl.style.width = w + 'px';
+        if (isMissing) clipEl.title = t('Kaynak dosya bulunamadı') + ': ' + (clip.sourcePath || '');
 
         // filmstrip / background
         clipEl.appendChild(buildClipInner(clip, w, left));
 
         // name label
         const nameLbl = mkEl('div', 'tl2-clip-name');
-        nameLbl.textContent = clip.name || '';
+        nameLbl.textContent = (isMissing ? '⚠ ' : '') + (clip.name || '');
         clipEl.appendChild(nameLbl);
 
         // mute + trash buttons — only on clips wide enough that they don't

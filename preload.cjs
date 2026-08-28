@@ -19,6 +19,8 @@ contextBridge.exposeInMainWorld('samet', {
   makeWindowStrip: (src, inSec, outSec, count) => ipcRenderer.invoke('make-window-strip', src, inSec, outSec, count),
   saveProject: (content) => ipcRenderer.invoke('save-project', content),
   openProject: () => ipcRenderer.invoke('open-project'),
+  // Which of these source paths are not on this machine (a project opened elsewhere).
+  checkMedia: (paths) => ipcRenderer.invoke('check-media', paths),
   analyzeAudio: (src) => ipcRenderer.invoke('analyze-audio', src),
   // "Samet ile aç" (Explorer right-click / file association): main sends the path.
   onOpenFile: (cb) => ipcRenderer.on('open-file', (_e, p) => cb(p)),

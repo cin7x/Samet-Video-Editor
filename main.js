@@ -15,6 +15,7 @@ import { planSegments, windowRequest, windowAudioRequest, segmentConcatBuild, ov
 import { runFfmpeg, cancelExport, resetCancel } from './ffmpeg/runner.js';
 import { reducePeaks } from './src/model/peaks.js';
 import { ensureOutputExt } from './src/model/output.js';
+import { distinctSources, missingMediaMessage } from './src/model/media-check.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -430,9 +431,22 @@ async function renderSegmented(request, encoder, totalSec, onProgress) {
   }
 }
 
+// Sources the project points at that are not on this machine. Used by the renderer when
+// a project is opened, and by the export preflight below.
+ipcMain.handle('check-media', (_e, paths) => (paths || []).filter((p) => p && !existsSync(p)));
+
 ipcMain.handle('export-project', async (e, request) => {
   const t0 = Date.now();
   resetCancel();  // clear any stale cancel latch from a prior job
+
+  // Preflight. Without it a missing source is only discovered inside ffmpeg, after the
+  // whole fallback ladder has run, and the user is handed ffmpeg's own wording about a
+  // path instead of being told which of their files is gone. Checked here in main so
+  // the renderer cannot skip it.
+  const missing = distinctSources(request.clips).filter((p) => !existsSync(p));
+  if (missing.length) {
+    return { ok: false, error: 'Dışa aktarılamadı — kaynak dosyalar eksik.\n\n' + missingMediaMessage(missing) };
+  }
   // Same effective-duration rule the builder uses, so a speed-ramped clip (whose output
   // length only comes out of the shared time-map) doesn't skew the progress bar.
   const effDur = cbInternal.effDur;

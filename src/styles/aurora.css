@@ -947,6 +947,16 @@ body.tl-panning, body.tl-panning * { cursor: grabbing !important; }
 .tl2-lane:nth-child(even) { background: rgba(255,255,255,0.012); }
 /* hidden track → dim its clips on the timeline so the state is obvious */
 .tl2-lane.is-hidden .tl2-clip { opacity: 0.38; filter: grayscale(0.5); }
+/* Source file missing (project opened on another machine). Reads as broken at a
+   glance without hiding the clip — it is still selectable, movable and deletable. */
+.tl2-clip-missing {
+  outline: 1px dashed color-mix(in oklch, var(--danger, #e5484d) 70%, transparent);
+  outline-offset: -1px;
+  background-image: repeating-linear-gradient(135deg,
+    color-mix(in oklch, var(--danger, #e5484d) 12%, transparent) 0 6px,
+    transparent 6px 12px);
+}
+.tl2-clip-missing .tl2-clip-name { color: var(--danger, #e5484d); }
 /* Ctrl+drag rubber-band selection box */
 .tl2-marquee {
   position: absolute; z-index: 15; pointer-events: none;
@@ -1279,7 +1289,8 @@ body.tl-resizing, body.tl-resizing * { cursor: row-resize !important; }
 .mc-ic-svg .mc-ic-mark { stroke-width: 2.1; }
 .mc-info .mc-ic { background: var(--accent-ghost); color: var(--accent); }
 .mc-warn .mc-ic { background: color-mix(in oklch, var(--danger) 18%, transparent); color: var(--danger); }
-.mc-msg { font-size: 13px; color: var(--tx-2); line-height: 1.55; margin: 0 0 18px; padding-left: 45px; }
+/* pre-line: messages that list files put one per line. */
+.mc-msg { font-size: 13px; color: var(--tx-2); line-height: 1.55; margin: 0 0 18px; padding-left: 45px; white-space: pre-line; }
 .mc-acts { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 .mc-acts .btn { min-width: 78px; justify-content: center; }
 .mc-acts .btn.danger { background: color-mix(in oklch, var(--danger) 16%, var(--bg-2)); border-color: color-mix(in oklch, var(--danger) 40%, transparent); color: var(--danger); }
