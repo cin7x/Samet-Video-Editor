@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { mkdirSync, existsSync, statSync, readdirSync } from 'node:fs';
+import { mkdirSync, existsSync, statSync, readdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { writeFile, readFile, rm, appendFile, rename } from 'node:fs/promises';
 import { resolveFfmpegPath, resolveFfprobePath } from './ffmpeg/paths.js';
@@ -11,6 +11,7 @@ import { detectEncoder, detectAv1Encoder } from './ffmpeg/encoder-detect.js';
 import { probeMedia } from './ffmpeg/probe.js';
 import { buildArgs, needsReencode, _internal as cbInternal } from './ffmpeg/command-builder.js';
 import { probeKeyframeMap } from './ffmpeg/keyframe-probe.js';
+import { planSegments, windowRequest, windowAudioRequest, segmentConcatBuild, overallPercent } from './ffmpeg/segment-plan.js';
 import { runFfmpeg, cancelExport, resetCancel } from './ffmpeg/runner.js';
 import { reducePeaks } from './src/model/peaks.js';
 import { ensureOutputExt } from './src/model/output.js';
@@ -321,6 +322,114 @@ function probeDurationSec(file) {
   });
 }
 
+// --- Segmented render -------------------------------------------------------
+//
+// One ffmpeg call per project opens one input and keeps one overlay alive per clip for
+// the whole timeline. Measured: 1.8 GB peak at 10 clips, 5.9 GB at 50 (the machine that
+// reported this was at 97% RAM with ffmpeg holding 5,591 MB and the CPU at 7.5% — it was
+// paging, not encoding), plus ~0.015 s of filter overhead per clip per output second,
+// and a hard stop near 80 clips where the command line passes Windows' 32,767-character
+// limit and spawn fails with ENAMETOOLONG.
+//
+// Rendering window by window bounds all three: a window only carries the clips that
+// overlap it, so inputs, memory and command length stop growing with project length.
+// Below the threshold the single pass is left alone — it is simpler and skips the
+// concat/mux tail.
+const SEGMENT_MIN_CLIPS = 8;
+const SEGMENT_MAX_CLIPS_PER_WINDOW = 6;
+const SEGMENT_MAX_WINDOW_SEC = 60;
+// Windows are the work; the concat and mux that follow are copies and take seconds.
+const SEGMENT_RENDER_SHARE = 0.95;
+
+function mediaClipCount(request) {
+  return request.clips.filter((c) => c.type !== 'text').length;
+}
+
+function shouldSegment(request, build) {
+  return build.mode === 'encode' && mediaClipCount(request) >= SEGMENT_MIN_CLIPS;
+}
+
+/**
+ * Render `request` window by window and assemble the result at request.outPath.
+ *
+ * Audio is windowed too, as WAV. Two things force that shape: the audio pass opens the
+ * same inputs as the video one, so running it over the whole timeline hits the same
+ * command-line wall (measured: past 32,767 characters at 150 clips), and PCM is the only
+ * format that survives a -c copy concat sample-exactly — AAC would leak its ~1024-sample
+ * priming delay at every seam. Sound is encoded once, at the final mux.
+ *
+ * Returns the same shape as runFfmpeg: { ok } | { ok:false, error } | { ok:false, cancelled }.
+ */
+async function renderSegmented(request, encoder, totalSec, onProgress) {
+  const windows = planSegments(request.clips, {
+    maxClips: SEGMENT_MAX_CLIPS_PER_WINDOW,
+    maxWindowSec: SEGMENT_MAX_WINDOW_SEC,
+  });
+  if (!windows.length) return { ok: false, error: 'Dışa aktarılacak klip yok' };
+
+  // Whether the single-pass build would have carried audio — reuse its own decision
+  // rather than re-deriving the muted/ramp rules here.
+  const wantsAudio = buildArgs(request, encoder).args.includes('[aout]');
+
+  const dir = mkdtempSync(path.join(tmpdir(), 'samet-seg-'));
+  const clean = () => { try { rmSync(dir, { recursive: true, force: true }); } catch (_) {} };
+
+  try {
+    const files = [];
+    const wavs = [];
+    for (let i = 0; i < windows.length; i++) {
+      const file = path.join(dir, `seg-${String(i).padStart(4, '0')}.mp4`);
+      const sub = windowRequest(request, windows[i], file);
+      const winDur = windows[i].endSec - windows[i].startSec;
+      const report = (p) => onProgress(overallPercent(windows, i, p) * SEGMENT_RENDER_SHARE);
+
+      let r = await runFfmpeg(FFMPEG(), buildArgs(sub, encoder), winDur, report);
+      // A window that fails is retried once on the software path — the same last-resort
+      // tier the single-pass ladder ends on, applied per window instead of per project.
+      if (!r.ok && !r.cancelled) {
+        r = await runFfmpeg(FFMPEG(), buildArgs({ ...sub, noHwaccel: true }, 'libx264'), winDur, report);
+      }
+      if (!r.ok) { clean(); return r; }
+      files.push(file);
+
+      if (wantsAudio) {
+        const wav = path.join(dir, `seg-${String(i).padStart(4, '0')}.wav`);
+        r = await runFfmpeg(FFMPEG(), buildArgs(windowAudioRequest(request, windows[i], wav), encoder), winDur, () => {});
+        if (!r.ok) { clean(); return r; }
+        wavs.push(wav);
+      }
+    }
+
+    const videoOnlyOut = wantsAudio ? path.join(dir, 'video.mp4') : request.outPath;
+    let r = await runFfmpeg(FFMPEG(), segmentConcatBuild(files, videoOnlyOut), totalSec, () => {});
+    if (!r.ok) { clean(); return r; }
+
+    if (wantsAudio) {
+      const wav = path.join(dir, 'audio.wav');
+      r = await runFfmpeg(FFMPEG(), segmentConcatBuild(wavs, wav), totalSec, () => {});
+      if (!r.ok) { clean(); return r; }
+
+      // The one place sound is encoded. No -shortest: every window was padded to its
+      // exact length, so the two streams already match and a mismatch would be a bug
+      // worth seeing rather than silently trimming away.
+      r = await runFfmpeg(FFMPEG(), {
+        mode: 'encode',
+        args: ['-y', '-i', videoOnlyOut, '-i', wav,
+          '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k',
+          '-progress', 'pipe:1', '-nostats', request.outPath],
+      }, totalSec, () => {});
+      if (!r.ok) { clean(); return r; }
+    }
+
+    onProgress(100);
+    clean();
+    return { ok: true, segments: windows.length };
+  } catch (err) {
+    clean();
+    return { ok: false, error: String(err && err.message || err) };
+  }
+}
+
 ipcMain.handle('export-project', async (e, request) => {
   const t0 = Date.now();
   resetCancel();  // clear any stale cancel latch from a prior job
@@ -345,7 +454,11 @@ ipcMain.handle('export-project', async (e, request) => {
   // concat demuxer's inpoint otherwise rewinds to the preceding keyframe and leaks that
   // whole GOP into the output). Probing keyframes costs one ffprobe per distinct source,
   // so only spend it when nothing ELSE already forces a re-encode.
-  if (!needsReencode(request, { ignoreCutAlignment: true })) {
+  // Also skip it once the project is big: a montage's cuts effectively never all land
+  // on keyframes, so on a long timeline the scan reads every source end to end and the
+  // answer is "re-encode" anyway. That scan happens before the first progress event, so
+  // paying it for nothing looks exactly like an export that never starts.
+  if (!needsReencode(request, { ignoreCutAlignment: true }) && mediaClipCount(request) < SEGMENT_MIN_CLIPS) {
     const sourceKeyframes = await probeKeyframeMap(FFPROBE(), request.clips.map((c) => c.sourcePath));
     request = { ...request, sourceKeyframes };
   }
@@ -359,7 +472,19 @@ ipcMain.handle('export-project', async (e, request) => {
   let build = buildArgs(request, encoder);
   let usedEncoder = build.mode === 'copy' ? 'copy' : encoder;
   let note = '';
-  let r = await runFfmpeg(FFMPEG(), build, totalSec, onP);
+
+  // Big timelines go window by window (see renderSegmented). It runs its own per-window
+  // software retry, so the decode ladder below is skipped: falling back to a single pass
+  // would rebuild the very command that exhausts memory on this project.
+  const segmented = shouldSegment(request, build);
+  let r;
+  if (segmented) {
+    note += `segmented(${mediaClipCount(request)} klip); `;
+    r = await renderSegmented(request, encoder, totalSec, onP);
+    if (r.segments) note += `${r.segments} pencere; `;
+  } else {
+    r = await runFfmpeg(FFMPEG(), build, totalSec, onP);
+  }
 
   // The concat-demuxer copy path can mangle VFR / broken-metadata sources (common
   // in game captures) into a ~0-second file. Verify; if broken, re-encode (decode
@@ -383,13 +508,13 @@ ipcMain.handle('export-project', async (e, request) => {
   // not a broken encoder — step down rather than fall straight to a ~100s CPU encode.
   const hwEncoder = /nvenc|qsv|amf/.test(usedEncoder);
   // Tier 1: cuvid failed → generic vendor hwaccel (the previously-proven `-hwaccel cuda`).
-  if (!r.ok && !r.cancelled && build.mode === 'encode' && hwEncoder) {
+  if (!segmented && !r.ok && !r.cancelled && build.mode === 'encode' && hwEncoder) {
     note += `cuvid-failed->hwaccel; `;
     build = buildArgs({ ...request, forceEncode: true, noCuvid: true }, encoder);
     r = await runFfmpeg(FFMPEG(), build, totalSec, onP);
   }
   // Tier 2: HW decode failed → `-hwaccel auto` (still GPU encode).
-  if (!r.ok && !r.cancelled && build.mode === 'encode' && hwEncoder) {
+  if (!segmented && !r.ok && !r.cancelled && build.mode === 'encode' && hwEncoder) {
     note += `${usedEncoder}+hwdecode-failed->auto-decode; `;
     build = buildArgs({ ...request, forceEncode: true, forceAutoDecode: true }, encoder);
     r = await runFfmpeg(FFMPEG(), build, totalSec, onP);
@@ -398,7 +523,7 @@ ipcMain.handle('export-project', async (e, request) => {
   // Still failing (HW encoder driver issue OR a failed software-fallback decode) → retry
   // with a CPU encoder AND software decode (-hwaccel off). Skip on user-cancel — a kill
   // is not a failure to recover from.
-  if (!r.ok && !r.cancelled && build.mode === 'encode') {
+  if (!segmented && !r.ok && !r.cancelled && build.mode === 'encode') {
     const sw = wantAv1 ? 'libsvtav1' : 'libx264';
     note += `${usedEncoder}-failed->${sw}+sw-decode; `;
     build = buildArgs({ ...request, forceEncode: true, noHwaccel: true }, sw);

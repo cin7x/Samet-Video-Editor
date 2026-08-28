@@ -1128,3 +1128,50 @@ test('transition run: a clip outside the run is still composited (ids absent)', 
   assert.match(fc, /xfade=transition=fade/, 'the run itself must still build');
   assert.equal((fc.match(/overlay=/g) || []).length, 2, 'run output + the track-1 clip must both be overlaid');
 });
+
+// ---------------------------------------------------------------------------
+// Segmented render support: videoOnly and padToSec
+// ---------------------------------------------------------------------------
+
+test('videoOnly drops the audio map and passes -an', () => {
+  // brightness forces the encode path; a plain untrimmed clip would stream-copy and
+  // never build a filter graph at all.
+  const clips = [makeClip({ brightness: 105 })];
+  const result = buildArgs(makeRequest(clips, {}, {}), 'libx264');
+  assert.equal(result.mode, 'encode');
+  assert.ok(result.args.includes('[aout]'), 'the normal build maps audio');
+
+  const vo = buildArgs({ ...makeRequest(clips, {}, {}), videoOnly: true }, 'libx264');
+  assert.ok(!vo.args.includes('[aout]'), 'videoOnly must not map an audio stream');
+  assert.ok(vo.args.includes('-an'), 'videoOnly must disable audio explicitly');
+});
+
+test('padToSec pads the audio pass to exactly the window length', () => {
+  // Without this a window whose clips fall silent early yields a short WAV, and every
+  // short window shifts the rest of the concatenated audio earlier against the picture.
+  const req = {
+    ...makeRequest([makeClip({ outSec: 2 })], {}, {}),
+    target: { kind: 'audio', audioFormat: 'wav' },
+    padToSec: 5,
+    outPath: 'seg.wav',
+  };
+  const b = buildArgs(req, 'libx264');
+  const fc = b.args[b.args.indexOf('-filter_complex') + 1];
+  assert.match(fc, /apad/, 'the audio chain must be padded');
+  const tIdx = b.args.indexOf('-t');
+  assert.ok(tIdx > 0, '-t must bound the padded output');
+  assert.equal(b.args[tIdx + 1], '5');
+  assert.ok(tIdx < b.args.length - 1, '-t is an output option, before the file');
+});
+
+test('an audio build without padToSec is unchanged', () => {
+  const req = {
+    ...makeRequest([makeClip()], {}, {}),
+    target: { kind: 'audio', audioFormat: 'wav' },
+    outPath: 'a.wav',
+  };
+  const b = buildArgs(req, 'libx264');
+  assert.ok(!b.args.includes('-t'), 'no -t without padToSec');
+  const fc = b.args[b.args.indexOf('-filter_complex') + 1];
+  assert.doesNotMatch(fc, /apad/, 'no apad without padToSec');
+});

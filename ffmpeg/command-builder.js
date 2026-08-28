@@ -1009,6 +1009,15 @@ function buildEncodeArgs(request, encoder) {
     const isWav = target.audioFormat === 'wav';
     const codec = isWav ? 'pcm_s16le' : 'libmp3lame';
     const audioArgs = isWav ? [] : ['-b:a', '192k'];
+
+    // padToSec: the segmented renderer asks for exactly one window's worth of audio.
+    // A window whose clips fall silent before its end would otherwise produce a short
+    // file, and each short window pulls the rest of the concatenated audio earlier
+    // against the picture. apad fills the tail, -t trims it to the window.
+    let amap = '[aout]';
+    const padTo = request.padToSec > 0 ? request.padToSec : 0;
+    if (padTo) { fc += `;[aout]apad[aoutp]`; amap = '[aoutp]'; }
+
     return {
       mode: 'encode',
       concatListContent: null,
@@ -1017,9 +1026,10 @@ function buildEncodeArgs(request, encoder) {
         ...inputArgs,
         '-filter_complex', fc,
         '-vn',
-        '-map', '[aout]',
+        '-map', amap,
         '-c:a', codec,
         ...audioArgs,
+        ...(padTo ? ['-t', String(padTo)] : []),
         '-progress', 'pipe:1', '-nostats',
         request.outPath,
       ],
@@ -1027,7 +1037,12 @@ function buildEncodeArgs(request, encoder) {
   }
 
   // --- MP4 encode path ---
-  const { inputArgs, filterParts, hasAudio, usedAlpha, videoOut, textFiles } = buildCompositeFilters(clips, dims, { audio: true, fps, decode });
+  // videoOnly: the segmented renderer builds each window's picture on its own and takes
+  // the audio from one separate full-timeline pass. Per-window AAC concatenated with
+  // -c copy would leak the encoder's ~1024-sample priming delay at every seam, and a
+  // long montage has enough seams for that to drift audibly against the picture.
+  const wantAudio = !request.videoOnly;
+  const { inputArgs, filterParts, hasAudio, usedAlpha, videoOut, textFiles } = buildCompositeFilters(clips, dims, { audio: wantAudio, fps, decode });
   let fc = filterParts.join(';');
   let vmap = videoOut;
   // Flatten any alpha (opacity) to yuv420p in-graph so nvenc accepts it (the
@@ -1036,8 +1051,10 @@ function buildEncodeArgs(request, encoder) {
   const quality = request.quality || 'balanced';
 
   const args = ['-y', ...inputArgs, '-filter_complex', fc, '-map', vmap];
-  if (hasAudio) {
+  if (hasAudio && wantAudio) {
     args.push('-map', '[aout]', '-c:a', 'aac', '-b:a', '192k');
+  } else {
+    args.push('-an');
   }
   args.push('-c:v', encoder, ...qualityArgs(encoder, quality));
   // 8-bit yuv420p: required by h264_nvenc (no 10-bit) and the most compatible
@@ -1059,4 +1076,4 @@ export function buildArgs(request, encoder) {
   return buildEncodeArgs(request, encoder);
 }
 
-export const _internal = { CONCAT_PLACEHOLDER, atempoChain, qualityArgs, piecewiseExpr, effDur };
+export const _internal = { CONCAT_PLACEHOLDER, atempoChain, qualityArgs, piecewiseExpr, effDur, escapeConcatPath };

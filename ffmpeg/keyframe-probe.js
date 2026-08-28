@@ -38,13 +38,26 @@ export function probeKeyframes(ffprobePath, file) {
 }
 
 /**
- * Probe every distinct source path once, in parallel.
+ * Probe every distinct source path once.
  * Returns { [sourcePath]: number[] } for `request.sourceKeyframes`.
+ *
+ * Bounded concurrency: `-skip_frame nokey` still demuxes the whole file, so this reads
+ * every source end to end. Launching one per source at once put N multi-gigabyte scans
+ * on a single disk before the export could emit its first progress event - from the
+ * outside that is an export that never starts.
+ *
+ * `probe` is injectable so the bound itself can be tested without spawning ffprobe.
  */
-export async function probeKeyframeMap(ffprobePath, paths) {
+export async function probeKeyframeMap(ffprobePath, paths, { concurrency = 2, probe = probeKeyframes } = {}) {
   const uniq = [...new Set((paths || []).filter(Boolean))];
-  const lists = await Promise.all(uniq.map((p) => probeKeyframes(ffprobePath, p)));
   const map = {};
-  uniq.forEach((p, i) => { map[p] = lists[i]; });
+  let next = 0;
+  const worker = async () => {
+    while (next < uniq.length) {
+      const p = uniq[next++];
+      map[p] = await probe(ffprobePath, p);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, uniq.length)) }, worker));
   return map;
 }
