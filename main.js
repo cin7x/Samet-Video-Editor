@@ -13,6 +13,7 @@ import { buildArgs, needsReencode, _internal as cbInternal } from './ffmpeg/comm
 import { probeKeyframeMap } from './ffmpeg/keyframe-probe.js';
 import { runFfmpeg, cancelExport, resetCancel } from './ffmpeg/runner.js';
 import { reducePeaks } from './src/model/peaks.js';
+import { ensureOutputExt } from './src/model/output.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -290,9 +291,24 @@ ipcMain.handle('make-window-strip', async (_e, src, inSec, outSec, count) => {
   return cachedStrip(outDir);
 });
 
+// Human label per container, for the save dialog's file-type filter.
+const EXT_LABEL = { mp4: 'MP4 video', gif: 'GIF', mp3: 'MP3 ses', wav: 'WAV ses' };
+
 ipcMain.handle('choose-output', async (_e, name) => {
-  const r = await dialog.showSaveDialog({ defaultPath: name });
-  return r.canceled ? null : r.filePath;
+  // The renderer passes a default filename ('samet.mp4' / 'samet.gif' / ...) — the
+  // extension in it IS the container the export target needs.
+  const ext = (path.extname(String(name || '')).slice(1) || 'mp4').toLowerCase();
+  // Without `filters` Windows sets no default extension, so a user who retypes the
+  // filename ('samet.mp4' -> 'sametss') hands ffmpeg an extensionless path and every
+  // tier of the fallback ladder dies on "Unable to choose an output format".
+  const r = await dialog.showSaveDialog({
+    defaultPath: name,
+    filters: [{ name: EXT_LABEL[ext] || ext.toUpperCase(), extensions: [ext] }],
+  });
+  if (r.canceled || !r.filePath) return null;
+  // Backstop for what the dialog's default extension can't cover: other platforms, and
+  // a wrong extension typed on purpose.
+  return ensureOutputExt(r.filePath, ext);
 });
 
 function probeDurationSec(file) {
@@ -391,7 +407,11 @@ ipcMain.handle('export-project', async (e, request) => {
   }
 
   const elapsedMs = Date.now() - t0;
-  const line = `[${new Date(t0).toISOString()}] target=${request.target.kind}${request.target.height ? '/' + request.target.height : ''} mode=${build.mode} encoder=${usedEncoder} ${note}ok=${r.ok} elapsed=${(elapsedMs / 1000).toFixed(1)}s err=${r.error ? r.error.slice(0, 200) : '-'}\n`;
+  // r.error is now the extracted fatal line(s), so flatten it to keep one job on one log
+  // line, and write the raw stderr tail underneath — that is what a hard case needs.
+  const errLine = r.error ? String(r.error).replace(/\s*\n\s*/g, ' | ').slice(0, 300) : '-';
+  const line = `[${new Date(t0).toISOString()}] target=${request.target.kind}${request.target.height ? '/' + request.target.height : ''} mode=${build.mode} encoder=${usedEncoder} ${note}ok=${r.ok} elapsed=${(elapsedMs / 1000).toFixed(1)}s err=${errLine}\n`
+    + (r.ok || !r.errorRaw ? '' : String(r.errorRaw).split(/\r?\n/).map((l) => '    | ' + l).join('\n') + '\n');
   try { await appendFile(path.join(tmpdir(), 'samet-export.log'), line); } catch (_) {}
 
   // Move the temp render over the real target (input==output collision case).

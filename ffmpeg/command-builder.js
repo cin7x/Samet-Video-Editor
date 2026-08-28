@@ -510,8 +510,11 @@ function buildCompositeFilters(clips, { W, H }, { audio = true, fps = 30, decode
   }
 
   // Stable inputIdx per clip: position in the clips array = ffmpeg input index.
+  // Keyed by the clip OBJECT, not clip.id: the export request built by the renderer
+  // carries no id, and keying on `undefined` collapsed this map to a single entry (the
+  // last clip) — a transition run then crossfaded the wrong source with itself.
   const clipInputIdx = new Map();
-  for (let i = 0; i < clips.length; i++) clipInputIdx.set(clips[i].id, i);
+  for (let i = 0; i < clips.length; i++) clipInputIdx.set(clips[i], i);
 
   const filterParts = [];
   const vLabels = []; // { label, startSec, endSec, x, y }
@@ -535,13 +538,13 @@ function buildCompositeFilters(clips, { W, H }, { audio = true, fps = 30, decode
 
     for (const run of runs) {
       if (!run.isRun) continue; // single-clip "run" — handled below
-      for (const c of run.clips) inRun.add(c.id);
+      for (const c of run.clips) inRun.add(c);
 
       const rclips = run.clips;
       const runStart = rclips[0].startSec;
 
       // ── Video: build xfade chain ────────────────────────────────────────
-      const firstIdx = clipInputIdx.get(rclips[0].id);
+      const firstIdx = clipInputIdx.get(rclips[0]);
       const firstVChain = buildClipVideoChain(rclips[0], firstIdx, { W, H }, { fps });
       let prevVLabel = `[rv${runCounter}_0]`;
       filterParts.push(firstVChain + prevVLabel);
@@ -550,18 +553,18 @@ function buildCompositeFilters(clips, { W, H }, { audio = true, fps = 30, decode
       // Each clip's run-local start = where its content first appears (the xfade offset).
       // Audio reuses this so a survivor's delay accounts for any dropped (muted/ramp) clips
       // before it — chaining acrossfade by survivor index would mis-align them otherwise.
-      const clipRunLocalStart = new Map([[rclips[0].id, 0]]);
+      const clipRunLocalStart = new Map([[rclips[0], 0]]);
 
       for (let k = 1; k < rclips.length; k++) {
         const rc = rclips[k];
         const { type: trType, durationSec: D } = rc.transitionIn;
-        const inputIdxK = clipInputIdx.get(rc.id);
+        const inputIdxK = clipInputIdx.get(rc);
         const chainK = buildClipVideoChain(rc, inputIdxK, { W, H }, { fps });
         const nextVLabel = `[rv${runCounter}_${k}]`;
         filterParts.push(chainK + nextVLabel);
 
         const offset = Math.max(0, accDur - D);
-        clipRunLocalStart.set(rc.id, offset);
+        clipRunLocalStart.set(rc, offset);
         const isLastXfade = k === rclips.length - 1;
         const outVLabel = isLastXfade ? `[run_v${runCounter}]` : `[rvx${runCounter}_${k}]`;
         filterParts.push(
@@ -585,7 +588,7 @@ function buildCompositeFilters(clips, { W, H }, { audio = true, fps = 30, decode
       if (audio) {
         const runAChains = []; // { chain, clipRef }
         for (const rc of rclips) {
-          const aChain = buildClipAudioChain(rc, clipInputIdx.get(rc.id));
+          const aChain = buildClipAudioChain(rc, clipInputIdx.get(rc));
           if (aChain) runAChains.push({ chain: aChain, clipRef: rc });
         }
 
@@ -621,7 +624,7 @@ function buildCompositeFilters(clips, { W, H }, { audio = true, fps = 30, decode
           // survivors don't overlap, so this stays in sync with the video xfade chain.
           const delayed = runAChains.map((a, idx) => {
             const lbl = `[runa${runCounter}_${idx}]`;
-            const startMs = Math.round((runStart + (clipRunLocalStart.get(a.clipRef.id) || 0)) * 1000);
+            const startMs = Math.round((runStart + (clipRunLocalStart.get(a.clipRef) || 0)) * 1000);
             filterParts.push(a.chain + `,adelay=${startMs}:all=1${lbl}`);
             return lbl;
           });
@@ -643,7 +646,7 @@ function buildCompositeFilters(clips, { W, H }, { audio = true, fps = 30, decode
   // ── Single-clip pass (clips NOT in any run) ─────────────────────────────
   for (let i = 0; i < clips.length; i++) {
     const c = clips[i];
-    if (inRun.has(c.id)) continue;
+    if (inRun.has(c)) continue;
     if (c.type === 'audio') continue; // audio-only: no video stream
 
     const START = c.startSec;
@@ -785,7 +788,7 @@ function buildCompositeFilters(clips, { W, H }, { audio = true, fps = 30, decode
   if (audio) {
     for (let i = 0; i < clips.length; i++) {
       const c = clips[i];
-      if (inRun.has(c.id)) continue; // run clips already handled above
+      if (inRun.has(c)) continue; // run clips already handled above
       if (c.type === 'image' || c.muted) continue;
       if (hasSpeedKf(c)) continue; // S1: ramp audio carried by music track
 

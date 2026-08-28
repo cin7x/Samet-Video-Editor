@@ -1117,7 +1117,7 @@ body.tl-panning, body.tl-panning * { cursor: grabbing !important; }
 /* export-done dialog action row (Klasörde göster + Tamam) */
 .exp-done-row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 12px; }
 .exp-err { padding: 14px 16px 16px; }
-.exp-err p { margin: 6px 0 0; color: var(--tx-2); font-size: 13px; word-break: break-word; }
+.exp-err p { margin: 6px 0 0; color: var(--tx-2); font-size: 13px; word-break: break-word; white-space: pre-line; }
 
 /* ===== Export-done receipt card ("Özet / Fiş") ===== */
 @keyframes exp-draw { to { stroke-dashoffset: 0; } }

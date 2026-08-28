@@ -13,6 +13,31 @@ export function parseProgress(line, totalSec) {
   return Math.min(100, Math.round((sec / totalSec) * 100));
 }
 
+// ffmpeg writes a full banner block per input to stderr, so a raw tail of a many-input
+// export is almost entirely input headers — the one line that says WHY the run died
+// scrolls out of view. A 53-input project surfaced webp input headers in the error
+// dialog while the real cause ("Unable to choose an output format") sat below the fold,
+// and the user blamed the image they had just added. Lead with the fatal lines instead.
+const FATAL_RE = /(Unable to choose an output format|Error initializing the muxer|Error opening output|Error opening input|No space left on device|Permission denied|Invalid argument|No such file or directory|does not contain any stream|Unknown encoder|Unknown decoder|Error while opening encoder|Cannot open|Could not open|Invalid data found|moov atom not found|Impossible to convert|Filter .* has an unconnected output|Error reinitializing filters)/i;
+
+/**
+ * Reduce ffmpeg stderr to the lines that explain the failure.
+ * Falls back to the raw tail when nothing matches, so an unrecognised failure is never
+ * swallowed. Keeps the FIRST matches — the root cause precedes its consequences
+ * ("unable to choose a format" -> "muxer init failed" -> "error opening output files").
+ */
+export function summarizeFfmpegError(stderr, tailLen = 800) {
+  const raw = String(stderr == null ? '' : stderr);
+  const hits = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const l = line.trim();
+    if (!l || !FATAL_RE.test(l)) continue;
+    const clean = l.replace(/^\[[^\]]*@[^\]]*\]\s*/, '');   // drop "[AVFormatContext @ 0x..]"
+    if (!hits.includes(clean)) hits.push(clean);
+  }
+  return hits.length ? hits.slice(0, 3).join('\n') : raw.slice(-tailLen).trim();
+}
+
 let current = null;
 let cancelled = false;
 
@@ -65,7 +90,7 @@ export function runFfmpeg(ffmpegPath, build, totalSec, onProgress) {
       // doesn't cancel" + a second process the user can't see).
       if (cancelled) { resolve({ ok: false, cancelled: true, error: 'İptal edildi' }); return; }
       if (code === 0) resolve({ ok: true });
-      else resolve({ ok: false, error: stderr.slice(-800) });
+      else resolve({ ok: false, error: summarizeFfmpegError(stderr), errorRaw: stderr.slice(-800) });
     });
     proc.on('error', (e) => {
       current = null;

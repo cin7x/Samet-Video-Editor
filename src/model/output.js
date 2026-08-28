@@ -23,3 +23,25 @@ export function nearestRatio(w, h) {
   }
   return best;
 }
+
+/**
+ * Force `ext` onto an export path.
+ *
+ * ffmpeg picks the muxer from the output filename's extension alone — the command
+ * builder never passes `-f` — so a path the user typed without one dies with
+ * "Unable to choose an output format", and one with the wrong extension silently
+ * targets the wrong container. The save dialog's `filters` normally supply a default
+ * extension on Windows, but that only covers the empty case, and only there.
+ *
+ * Appends rather than replaces: no text the user typed is ever thrown away
+ * ("clip.2024" → "clip.2024.mp4"). A leading dot is not an extension.
+ */
+export function ensureOutputExt(filePath, ext) {
+  if (!filePath) return filePath;
+  const want = String(ext || '').replace(/^\./, '').toLowerCase();
+  if (!want) return filePath;
+  const name = String(filePath).split(/[\\/]/).pop() || '';
+  const dot = name.lastIndexOf('.');
+  const have = dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
+  return have === want ? filePath : filePath + '.' + want;
+}

@@ -1093,3 +1093,38 @@ test('run audio: ramped MIDDLE clip muted → survivors amix at their own run-lo
   assert.match(fc, /amix=inputs=2/);              // two survivors mixed, not acrossfaded
   assert.doesNotMatch(fc, /acrossfade/);
 });
+
+// ---------------------------------------------------------------------------
+// Transition runs must not depend on a caller-supplied clip `id`.
+// buildExportRequest (renderer) never sent one, so every clip's id was undefined:
+// the input-index map collapsed to a single entry (the LAST clip) and the "already
+// in a run" set matched every clip. A run then crossfaded the wrong source with
+// itself and every non-run clip vanished. Keying on object identity removes the
+// dependency entirely.
+// ---------------------------------------------------------------------------
+
+test('transition run: each run member maps to its OWN input index (ids absent)', () => {
+  const clips = [
+    makeClip({ sourcePath: 'a.mp4', startSec: 0, inSec: 0, outSec: 3 }),
+    makeClip({ sourcePath: 'b.mp4', startSec: 3, inSec: 0, outSec: 3, transitionIn: { type: 'fade', durationSec: 0.5 } }),
+  ];
+  const result = buildArgs(makeRequest(clips), 'libx264');
+  const fc = result.args[result.args.indexOf('-filter_complex') + 1];
+  assert.match(fc, /\[0:v\]/, 'clip A must be built from input 0, not from its run partner');
+  assert.match(fc, /\[1:v\]/, 'clip B must be built from input 1');
+});
+
+test('transition run: a clip outside the run is still composited (ids absent)', () => {
+  const clips = [
+    makeClip({ sourcePath: 'a.mp4', startSec: 0, inSec: 0, outSec: 3 }),
+    makeClip({ sourcePath: 'b.mp4', startSec: 3, inSec: 0, outSec: 3, transitionIn: { type: 'fade', durationSec: 0.5 } }),
+    makeClip({ sourcePath: 'c.mp4', startSec: 0, inSec: 0, outSec: 3, trackIndex: 1 }),
+  ];
+  const result = buildArgs(makeRequest(clips), 'libx264');
+  const fc = result.args[result.args.indexOf('-filter_complex') + 1];
+  assert.match(fc, /\[0:v\]/, 'clip A must contribute a video chain');
+  assert.match(fc, /\[1:v\]/, 'clip B must contribute a video chain');
+  assert.match(fc, /\[2:v\]/, 'the track-1 overlay clip must contribute a video chain');
+  assert.match(fc, /xfade=transition=fade/, 'the run itself must still build');
+  assert.equal((fc.match(/overlay=/g) || []).length, 2, 'run output + the track-1 clip must both be overlaid');
+});

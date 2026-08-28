@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { outputDims, ratioToCss, RATIOS, nearestRatio } from '../src/model/output.js';
+import { outputDims, ratioToCss, RATIOS, nearestRatio, ensureOutputExt } from '../src/model/output.js';
 
 test('outputDims returns correct dims for 9:16', () => {
   const d = outputDims('9:16');
@@ -66,4 +66,34 @@ test('nearestRatio: invalid dims → null', () => {
   assert.equal(nearestRatio(0, 1080), null);
   assert.equal(nearestRatio(1920, 0), null);
   assert.equal(nearestRatio(undefined, undefined), null);
+});
+
+// ---------------------------------------------------------------------------
+// ensureOutputExt — ffmpeg picks the muxer from the output extension alone.
+// ---------------------------------------------------------------------------
+
+// The reported failure verbatim: the user retyped the save-dialog filename as "sametss"
+// and every tier of the export fallback ladder died on "Unable to choose an output format".
+test('ensureOutputExt appends the extension when the user typed none', () => {
+  assert.equal(ensureOutputExt('C:\\Users\\y\\Downloads\\sametss', 'mp4'), 'C:\\Users\\y\\Downloads\\sametss.mp4');
+  assert.equal(ensureOutputExt('/home/y/sametss', 'mp4'), '/home/y/sametss.mp4');
+});
+
+test('ensureOutputExt leaves a correct extension alone (any case)', () => {
+  assert.equal(ensureOutputExt('C:\\out\\clip.mp4', 'mp4'), 'C:\\out\\clip.mp4');
+  assert.equal(ensureOutputExt('C:\\out\\clip.MP4', 'mp4'), 'C:\\out\\clip.MP4');
+  assert.equal(ensureOutputExt('C:\\out\\sound.wav', '.wav'), 'C:\\out\\sound.wav');
+});
+
+test('ensureOutputExt appends when the typed extension is the wrong container', () => {
+  // ffmpeg would otherwise pick the mp3 muxer for a video export and die on the video stream.
+  assert.equal(ensureOutputExt('C:\\out\\clip.mp3', 'mp4'), 'C:\\out\\clip.mp3.mp4');
+});
+
+test('ensureOutputExt is not fooled by dots in the directory or a leading-dot name', () => {
+  assert.equal(ensureOutputExt('C:\\my.videos\\sametss', 'mp4'), 'C:\\my.videos\\sametss.mp4');
+  assert.equal(ensureOutputExt('C:\\out\\.samet', 'mp4'), 'C:\\out\\.samet.mp4');
+  // Pins the basename split to BOTH separators: reading the whole path instead would take
+  // the leading dot of this name for a real extension and skip the append.
+  assert.equal(ensureOutputExt('C:\\out\\.mp4', 'mp4'), 'C:\\out\\.mp4.mp4');
 });
