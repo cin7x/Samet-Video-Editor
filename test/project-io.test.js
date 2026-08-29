@@ -164,3 +164,91 @@ test('round-trip keyframes defaults to {} when absent', () => {
   const restored = deserialize(JSON.stringify(raw));
   assert.deepEqual(restored.tracks[0].clips[0].keyframes, {});
 });
+
+// ---------------------------------------------------------------------------
+// Relative source paths
+//
+// Saving is unchanged: it still writes absolute paths, byte for byte as before. Only
+// READING understands a relative one, resolved against the .samet file's own folder.
+// That is what lets a packaged project — media beside the project file — open anywhere,
+// without touching the format every existing project is written in.
+// ---------------------------------------------------------------------------
+
+function oneClipProject(sourcePath) {
+  return {
+    outputRatio: '16:9',
+    tracks: [{ id: 't1', clips: [{
+      id: 'c1', sourcePath, type: 'video', name: 'a.mp4', codec: 'h264',
+      width: 1920, height: 1080, fps: 30, durationSec: 10,
+      inSec: 0, outSec: 5, startSec: 0, volume: 1, speed: 1, muted: false, preMuteVolume: 1,
+      fadeIn: 0, fadeOut: 0, brightness: 100, contrast: 100, saturation: 100, temp: 0, opacity: 100,
+      transform: null, fitMode: 'fit', crop: null, keyframes: {},
+    }] }],
+  };
+}
+
+/** Round-trip one source path through save + open from C:\Projeler\Montaj. */
+const src = (p) => deserialize(serialize(oneClipProject(p)), { baseDir: 'C:\\Projeler\\Montaj' })
+  .tracks[0].clips[0].sourcePath;
+
+test('a relative source resolves against the project folder', () => {
+  assert.equal(src('medya\\seg-001.mp4'), 'C:\\Projeler\\Montaj\\medya\\seg-001.mp4');
+  assert.equal(src('medya/seg-001.mp4'), 'C:\\Projeler\\Montaj\\medya\\seg-001.mp4');
+});
+
+test('an absolute Windows source is left exactly as written', () => {
+  assert.equal(src('D:\\Kayitlar\\repo.mp4'), 'D:\\Kayitlar\\repo.mp4');
+  assert.equal(src('D:/Kayitlar/repo.mp4'), 'D:/Kayitlar/repo.mp4');
+});
+
+test('a UNC source is absolute, not relative', () => {
+  assert.equal(src('\\\\sunucu\\pay\\repo.mp4'), '\\\\sunucu\\pay\\repo.mp4');
+});
+
+test('a POSIX absolute source is left alone', () => {
+  assert.equal(src('/home/y/repo.mp4'), '/home/y/repo.mp4');
+});
+
+test('without a baseDir a relative source is left untouched', () => {
+  const p = deserialize(serialize(oneClipProject('medya\\a.mp4')));
+  assert.equal(p.tracks[0].clips[0].sourcePath, 'medya\\a.mp4');
+});
+
+test('a POSIX project folder joins with forward slashes', () => {
+  const json = serialize(oneClipProject('medya/a.mp4'));
+  const p = deserialize(json, { baseDir: '/home/y/Montaj' });
+  assert.equal(p.tracks[0].clips[0].sourcePath, '/home/y/Montaj/medya/a.mp4');
+});
+
+test('a trailing separator on the project folder does not double up', () => {
+  const json = serialize(oneClipProject('medya/a.mp4'));
+  const p = deserialize(json, { baseDir: 'C:\\Projeler\\Montaj\\' });
+  assert.equal(p.tracks[0].clips[0].sourcePath, 'C:\\Projeler\\Montaj\\medya\\a.mp4');
+});
+
+test('serialize is unchanged when no mapPath is given', () => {
+  const json = serialize(oneClipProject('C:\\Kayitlar\\a.mp4'));
+  assert.match(json, /"sourcePath": "C:\\\\Kayitlar\\\\a\.mp4"/);
+});
+
+test('mapPath rewrites sources on the way out, and only those', () => {
+  const before = serialize(oneClipProject('C:\\Kayitlar\\a.mp4'));
+  const after = serialize(oneClipProject('C:\\Kayitlar\\a.mp4'), {
+    mapPath: (p) => 'medya/' + p.split(/[\\/]/).pop(),
+  });
+  assert.match(after, /"sourcePath": "medya\/a\.mp4"/);
+  // Everything else must survive the rewrite untouched.
+  const strip = (s) => s.replace(/"sourcePath": "[^"]*"/g, '');
+  assert.equal(strip(after), strip(before));
+});
+
+test('mapPath is not called for a clip that has no source', () => {
+  const proj = oneClipProject('C:\\a.mp4');
+  proj.tracks[0].clips.push({
+    id: 'c2', type: 'text', text: 'merhaba', sourcePath: null,
+    inSec: 0, outSec: 3, startSec: 5, keyframes: {},
+  });
+  const calls = [];
+  serialize(proj, { mapPath: (p) => { calls.push(p); return p; } });
+  assert.deepEqual(calls, ['C:\\a.mp4']);
+});

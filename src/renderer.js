@@ -12,6 +12,7 @@ import { createShortcutsEditor } from './ui/shortcuts-editor.js';
 import { t, getLang, setLang } from './ui/i18n.js';
 import { serialize, deserialize } from './model/project-io.js';
 import { distinctSources, missingMediaMessage } from './model/media-check.js';
+import { planPackage, repointProject } from './model/package-plan.js';
 import { createDropzone } from './ui/dropzone.js';
 import { createMediaBin } from './ui/mediabin.js';
 import { createContextMenu } from './ui/context-menu.js';
@@ -67,6 +68,7 @@ function updateStaticChrome() {
   const exp = document.querySelector('#btn-export .btn-label'); if (exp) exp.textContent = t('Dışa aktar');
   const opn = document.querySelector('#btn-open .btn-label'); if (opn) opn.textContent = t('Aç');
   const sav = document.querySelector('#btn-save .btn-label'); if (sav) sav.textContent = t('Kaydet');
+  const pkg = document.querySelector('#btn-package .btn-label'); if (pkg) pkg.textContent = t('Paketle');
 }
 function applyLang(l) {
   if (getLang() === l) return;
@@ -803,7 +805,10 @@ async function doOpen() {
   const r = await window.samet.openProject();
   if (!r || r.error) { if (r && r.error) alert(t('Açılamadı: ') + r.error); return; }
   try {
-    const loaded = deserialize(r.content);
+    // The folder the .samet came from: a packaged project stores its media relative to
+    // it, so it opens wherever the folder was copied to.
+    const baseDir = String(r.path || '').replace(/[\\/][^\\/]*$/, '');
+    const loaded = deserialize(r.content, { baseDir });
     ratioUserLocked = true;   // loaded project carries its own ratio — don't auto-override on import
     history = createHistory(loaded);
     playhead = 0;
@@ -922,6 +927,160 @@ fitBrandLogo();
 if (document.fonts && document.fonts.ready) document.fonts.ready.then(fitBrandLogo);  // refit once webfont metrics load
 
 // ── Save / Open buttons ────────────────────────────────────────────────────
+
+// ── Projeyi paketle ─────────────────────────────────────────────────────────
+//
+// A .samet stores absolute source paths, so sending one to someone else sends nothing
+// they can open — the clips arrive named but empty. Packaging copies the footage the
+// edit actually uses next to the project file and writes the project with relative
+// paths, so the folder opens on any machine.
+//
+// Trimmed, not whole: a montage cut from 18-minute captures uses a few hundred megabytes
+// of a source that is tens of gigabytes. The pad is what the other person can still
+// stretch a cut into; past it they cannot, and that is the trade for a package that can
+// actually be sent.
+let packaging = false;
+
+async function doPackage() {
+  if (packaging) return;
+  const clips = project().tracks.flatMap((tr) => tr.clips);
+  if (!clips.length) return;
+
+  const missing = await window.samet.checkMedia(distinctSources(clips));
+  if (missing.length) {
+    confirmModal({
+      title: t('Paketlenemiyor'),
+      tone: 'warn',
+      message: t('Paketlemek için kaynak dosyaların bu bilgisayarda olması gerekir.') + '\n\n' + missingMediaMessage(missing),
+    });
+    return;
+  }
+
+  const padSec = await askPackagePad();
+  if (padSec == null) return;
+
+  const destDir = await window.samet.choosePackageDir();
+  if (!destDir) return;
+
+  packaging = true;
+  const dlg = openPackageProgress();
+  try {
+    const plan = planPackage(clips, { padSec });
+    window.samet.onPackageProgress((p) => dlg.setProgress(p));
+    const resolved = await window.samet.copyPackageMedia(destDir, {
+      segments: plan.segments,
+      whole: plan.whole,
+    });
+    if (resolved.cancelled) { dlg.close(); return; }
+    if (resolved.error) { dlg.done({ ok: false, error: resolved.error }); return; }
+
+    const packaged = repointProject(project(), plan, resolved);
+    const w = await window.samet.writePackageProject(destDir, serialize(packaged));
+    if (!w.ok) { dlg.done({ ok: false, error: w.error }); return; }
+
+    dlg.done({
+      ok: true,
+      path: w.path,
+      dir: destDir,
+      files: (resolved.segments || []).length + (resolved.whole || []).length,
+      bytes: resolved.bytes || 0,
+    });
+  } catch (err) {
+    dlg.done({ ok: false, error: String(err && err.message || err) });
+  } finally {
+    packaging = false;
+  }
+}
+
+/** Ask how much room the other person gets around each cut. */
+function askPackagePad() {
+  return new Promise((resolve) => {
+    const back = document.createElement('div');
+    back.className = 'modal-back';
+    back.innerHTML = `
+      <div class="modal">
+        <div class="modal-head"><h3>${t('Projeyi paketle')}</h3><button id="x" class="icon-btn" title="${t('Kapat')}">✕</button></div>
+        <div class="pkg-body">
+          <p class="pkg-note">${t('Proje ve kullandığı görüntü tek klasöre çıkarılır. O klasörü gönderdiğiniz kişi kurguyu açar, izler ve düzenlemeye devam eder.')}</p>
+          <div class="label">${t('Kesim payı (saniye)')}</div>
+          <input id="pkg-pad" class="pkg-pad" type="number" min="0" max="60" step="1" value="3">
+          <p class="pkg-note">${t('Her klibin iki yanına bu kadar fazladan görüntü kopyalanır — karşı taraf kesimi bu kadar oynatabilir. Büyütmek paketi büyütür.')}</p>
+        </div>
+        <div class="exp-acts"><button id="go" class="btn primary">${t('Paketle')}</button></div>
+      </div>`;
+    document.body.appendChild(back);
+    const done = (v) => { back.remove(); resolve(v); };
+    back.querySelector('#x').onclick = () => done(null);
+    back.addEventListener('mousedown', (e) => { if (e.target === back) done(null); });
+    back.querySelector('#go').onclick = () => {
+      const n = Number(back.querySelector('#pkg-pad').value);
+      done(isFinite(n) && n >= 0 ? n : 3);
+    };
+  });
+}
+
+function openPackageProgress() {
+  const back = document.createElement('div');
+  back.className = 'modal-back';
+  back.innerHTML = `
+    <div class="modal exp-progress">
+      <div class="exp-top">
+        <span class="exp-spin"><svg viewBox="0 0 24 24"><circle class="exp-tr" cx="12" cy="12" r="9"/><circle class="exp-pg" cx="12" cy="12" r="9"/></svg></span>
+        <div><h3>${t('Paketleniyor')}</h3><div class="exp-sub">${t('Görüntü kopyalanıyor…')}</div></div>
+      </div>
+      <div class="exp-barrow">
+        <div class="exp-track exp-prep"><div class="exp-fill" id="pkg-fill"></div></div>
+        <div class="exp-meta"><span>${t('Kopyalanıyor')}</span><span id="pkg-pct" class="mono">%0</span></div>
+      </div>`;
+  document.body.appendChild(back);
+
+  const fmtSize = (b) => {
+    const gb = b / 1073741824;
+    return gb >= 1 ? `${gb.toFixed(2)} GB` : `${Math.max(1, Math.round(b / 1048576))} MB`;
+  };
+
+  return {
+    setProgress(p) {
+      const pct = Math.max(0, Math.min(100, Math.round(p)));
+      const fill = back.querySelector('#pkg-fill');
+      const trk = back.querySelector('.exp-track');
+      if (trk && pct > 0) trk.classList.remove('exp-prep');
+      if (fill) fill.style.width = pct + '%';
+      const lbl = back.querySelector('#pkg-pct');
+      if (lbl) lbl.textContent = '%' + pct;
+    },
+    close() { back.remove(); },
+    done(res) {
+      const m = back.querySelector('.modal');
+      if (!m) return;
+      m.classList.remove('exp-progress');
+      if (!res.ok) {
+        m.innerHTML = `
+          <div class="modal-head"><h3>${t('Projeyi paketle')}</h3><button id="x" class="icon-btn">✕</button></div>
+          <div class="exp-err"><p>${t('✗ Hata: ')}${String(res.error || '')}</p>
+            <div class="exp-done-row"><button id="ok" class="btn small">${t('Tamam')}</button></div></div>`;
+      } else {
+        m.innerHTML = `
+          <div class="modal-head"><h3>${t('Paket hazır')}</h3><button id="x" class="icon-btn">✕</button></div>
+          <div class="exp-err">
+            <p>${res.files} ${t('dosya')} · ${fmtSize(res.bytes)}<br>${String(res.dir || '')}</p>
+            <p class="pkg-note">${t('Bu klasörün tamamını gönderin. Karşı taraf içindeki proje.samet dosyasını açar.')}</p>
+            <div class="exp-done-row">
+              <button id="reveal" class="btn small">${t('Klasörde göster')}</button>
+              <button id="ok" class="btn small">${t('Tamam')}</button>
+            </div>
+          </div>`;
+        const rev = m.querySelector('#reveal');
+        if (rev) rev.onclick = () => window.samet.revealFile(res.path);
+      }
+      const x = m.querySelector('#x'); if (x) x.onclick = () => back.remove();
+      const ok = m.querySelector('#ok'); if (ok) ok.onclick = () => back.remove();
+    },
+  };
+}
+
+document.getElementById('btn-package').onclick = doPackage;
+
 document.getElementById('btn-save').onclick = doSave;
 document.getElementById('btn-open').onclick = doOpen;
 

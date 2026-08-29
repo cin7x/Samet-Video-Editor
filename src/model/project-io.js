@@ -1,14 +1,46 @@
 const VERSION = 2;
 
-// Project -> .samet JSON string (omits volatile fields: id, thumbnailPath, filmstrip).
-export function serialize(project) {
+// --- Source paths -----------------------------------------------------------
+//
+// A .samet has always stored absolute paths, and saving still does exactly that — the
+// output is unchanged, field for field. Only READING gained an understanding of a
+// relative path, resolved against the folder the .samet itself sits in. That is what
+// lets a packaged project (media in a folder beside the project file) open on any
+// machine, without changing the format every existing project is written in.
+//
+// This module runs in the renderer, so node:path is not available.
+
+function isAbsolutePath(p) {
+  return /^([A-Za-z]:[\\/]|[\\/][\\/]|\/)/.test(p);
+}
+
+/** Join a relative source onto the project folder, in that folder's own separator. */
+function joinPath(baseDir, rel) {
+  const sep = baseDir.includes('\\') ? '\\' : '/';
+  return baseDir.replace(/[\\/]+$/, '') + sep + rel.replace(/[\\/]+/g, sep);
+}
+
+function resolveSource(sourcePath, baseDir) {
+  if (!sourcePath || !baseDir || isAbsolutePath(sourcePath)) return sourcePath;
+  return joinPath(baseDir, sourcePath);
+}
+
+/**
+ * Project -> .samet JSON string (omits volatile fields: id, thumbnailPath, filmstrip).
+ *
+ * mapPath rewrites each clip's source on the way out. Its default is identity, so a
+ * plain save produces the same bytes it always has; the packager passes a mapper that
+ * turns absolute sources into paths relative to the package folder.
+ */
+export function serialize(project, { mapPath } = {}) {
+  const mapSource = (p) => (p && mapPath ? mapPath(p) : p);
   return JSON.stringify({
     version: VERSION,
     outputRatio: project.outputRatio || '16:9',
     tracks: project.tracks.map((t) => ({
       hidden: !!t.hidden, muted: !!t.muted, locked: !!t.locked,
       clips: t.clips.map((c) => ({
-        sourcePath: c.sourcePath, type: c.type, name: c.name,
+        sourcePath: mapSource(c.sourcePath), type: c.type, name: c.name,
         codec: c.codec, width: c.width, height: c.height, fps: c.fps, durationSec: c.durationSec,
         hasAudio: c.hasAudio,
         inSec: c.inSec, outSec: c.outSec, startSec: c.startSec,
@@ -28,8 +60,15 @@ export function serialize(project) {
 }
 
 let loadCounter = 0;
-// .samet JSON string -> Project (fresh ids; thumbnail/filmstrip left empty for the renderer to regenerate).
-export function deserialize(jsonString) {
+/**
+ * .samet JSON string -> Project (fresh ids; thumbnail/filmstrip left empty for the
+ * renderer to regenerate).
+ *
+ * baseDir is the folder the .samet was read from. A relative source is resolved against
+ * it; an absolute one is passed through untouched, so every project written so far
+ * loads exactly as before.
+ */
+export function deserialize(jsonString, { baseDir } = {}) {
   const data = JSON.parse(jsonString);
   if (!data || data.version !== VERSION) throw new Error('Geçersiz veya uyumsuz .samet dosyası');
   const tracks = (data.tracks || []).map((t) => ({
@@ -37,7 +76,7 @@ export function deserialize(jsonString) {
     hidden: !!t.hidden, muted: !!t.muted, locked: !!t.locked,
     clips: (t.clips || []).map((c) => ({
       id: 'clip-load-' + (++loadCounter),
-      sourcePath: c.sourcePath, type: c.type || 'video',
+      sourcePath: resolveSource(c.sourcePath, baseDir), type: c.type || 'video',
       name: c.name || (c.sourcePath || '').split(/[\\/]/).pop(),
       codec: c.codec, width: c.width, height: c.height, fps: c.fps, durationSec: c.durationSec,
       hasAudio: c.hasAudio ?? ((c.type || 'video') === 'video' || c.type === 'audio'),

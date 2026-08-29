@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseKeyframeTimes, probeKeyframeMap } from '../ffmpeg/keyframe-probe.js';
+import { parseKeyframeTimes, probeKeyframeMap, parseKeyframePackets } from '../ffmpeg/keyframe-probe.js';
 
 // `ffprobe -skip_frame nokey -select_streams v:0 -show_entries frame=pts_time -of csv=p=0`
 // emits one pts per line. The first line often carries a trailing comma (csv writer quirk)
@@ -53,4 +53,46 @@ test('probeKeyframeMap still probes each distinct source exactly once', async ()
   const map = await probeKeyframeMap('ffprobe', ['a.mp4', 'b.mp4', 'a.mp4', 'b.mp4'], { probe: fake });
   assert.deepEqual(seen.sort(), ['a.mp4', 'b.mp4']);
   assert.deepEqual(Object.keys(map).sort(), ['a.mp4', 'b.mp4']);
+});
+
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Keyframe packets (pts + dts)
+//
+// A stream copy is rebased on the first packet's DTS (-avoid_negative_ts make_zero),
+// while a cut is chosen against the PTS. With B-frames the two differ by the reorder
+// depth — measured 0.0667s, exactly two frames at 30fps — so packaging needs both.
+//
+// These come from packets rather than frames: under `-skip_frame nokey` ffprobe prints
+// a dts belonging to whatever packet it last read, which on the test source made the
+// keyframe at pts 0 report a dts of 3.93.
+// ---------------------------------------------------------------------------
+
+test('parseKeyframePackets keeps only keyframes, with both timestamps', () => {
+  const out = [
+    '4.000000,3.933333,K__',
+    '4.133333,3.966667,___',
+    '6.000000,5.933333,K__',
+    '6.066667,6.000000,___',
+  ].join('\n');
+  assert.deepEqual(parseKeyframePackets(out), [
+    { pts: 4, dts: 3.933333 },
+    { pts: 6, dts: 5.933333 },
+  ]);
+});
+
+test('parseKeyframePackets sorts by pts, since packets arrive in decode order', () => {
+  const out = '8.000000,7.933333,K__\n4.000000,3.933333,K__\n';
+  assert.deepEqual(parseKeyframePackets(out).map((p) => p.pts), [4, 8]);
+});
+
+test('parseKeyframePackets falls back to pts when a container reports no dts', () => {
+  assert.deepEqual(parseKeyframePackets('4.000000,N/A,K__\n'), [{ pts: 4, dts: 4 }]);
+});
+
+test('parseKeyframePackets ignores rows it cannot use', () => {
+  assert.deepEqual(parseKeyframePackets('N/A,N/A,K__\n\n'), []);
+  assert.deepEqual(parseKeyframePackets(''), []);
+  assert.deepEqual(parseKeyframePackets(null), []);
 });

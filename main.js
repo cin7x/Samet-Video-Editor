@@ -3,14 +3,16 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { mkdirSync, existsSync, statSync, readdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, existsSync, statSync, readdirSync, mkdtempSync, rmSync, copyFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { writeFile, readFile, rm, appendFile, rename } from 'node:fs/promises';
 import { resolveFfmpegPath, resolveFfprobePath } from './ffmpeg/paths.js';
 import { detectEncoder, detectAv1Encoder } from './ffmpeg/encoder-detect.js';
 import { probeMedia } from './ffmpeg/probe.js';
 import { buildArgs, needsReencode, _internal as cbInternal } from './ffmpeg/command-builder.js';
-import { probeKeyframeMap } from './ffmpeg/keyframe-probe.js';
+import { probeKeyframeMap, probeKeyframesNear } from './ffmpeg/keyframe-probe.js';
+import { segmentCopyBuild } from './ffmpeg/packager.js';
+import { packageRelPath, snapDownToKeyframePair } from './src/model/package-plan.js';
 import { planSegments, windowRequest, windowAudioRequest, segmentConcatBuild, overallPercent } from './ffmpeg/segment-plan.js';
 import { runFfmpeg, cancelExport, resetCancel } from './ffmpeg/runner.js';
 import { reducePeaks } from './src/model/peaks.js';
@@ -582,6 +584,92 @@ ipcMain.handle('detect-encoder', async () => {
   if (_encoderCache) return _encoderCache;
   try { _encoderCache = await detectEncoder(FFMPEG()); } catch (_) { _encoderCache = 'libx264'; }
   return _encoderCache;
+});
+
+
+// --- Project packaging ------------------------------------------------------
+//
+// A .samet carries absolute source paths, so sending one to someone else sends nothing
+// they can open. Packaging copies the used footage next to the project file and writes
+// the project with relative paths, so the whole folder opens anywhere.
+//
+// The copies are stream copies, snapped to a keyframe, so packaging is lossless and
+// runs at disk speed. The renderer plans what to copy (package-plan.js) and rebases the
+// clips afterwards; main only does the filesystem and ffmpeg work.
+
+ipcMain.handle('choose-package-dir', async () => {
+  const r = await dialog.showOpenDialog({
+    title: 'Paketin oluşturulacağı klasörü seçin',
+    properties: ['openDirectory', 'createDirectory'],
+    buttonLabel: 'Buraya paketle',
+  });
+  return r.canceled || !r.filePaths[0] ? null : r.filePaths[0];
+});
+
+ipcMain.handle('copy-package-media', async (e, destDir, plan) => {
+  resetCancel();
+  const mediaDir = path.join(destDir, 'medya');
+  try { mkdirSync(mediaDir, { recursive: true }); }
+  catch (err) { return { error: 'Klasör oluşturulamadı: ' + err.message }; }
+
+  const segs = plan.segments || [];
+  const wholes = plan.whole || [];
+  const total = segs.length + wholes.length || 1;
+  let done = 0;
+  const step = () => e.sender.send('package-progress', Math.round((++done / total) * 100));
+
+  const abs = (rel) => path.join(destDir, rel.split('/').join(path.sep));
+
+  const segments = [];
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i];
+    const relPath = packageRelPath(i, s.sourcePath);
+    const out = abs(relPath);
+
+    let actualStartSec = null;
+    // Only the keyframes around this cut matter, so read a window instead of scanning
+    // the whole source — on an 18-minute capture that is seconds instead of minutes.
+    const kf = snapDownToKeyframePair(await probeKeyframesNear(FFPROBE(), s.sourcePath, s.startSec), s.startSec);
+    if (kf) {
+      // Seek on the keyframe's PTS, rebase on its DTS — see packager.js. They differ by
+      // the reorder depth, and swapping them either selects the wrong keyframe or puts
+      // every clip in the package two frames out.
+      const durationSec = s.endSec - kf.dts;
+      const r = await runFfmpeg(FFMPEG(), segmentCopyBuild(s.sourcePath, kf.pts, durationSec, out), durationSec, () => {});
+      if (r.cancelled) return { cancelled: true };
+      if (r.ok) actualStartSec = kf.dts;
+    }
+    // No keyframe grid, or the cut failed: copy the source whole and shift nothing.
+    // Bigger, but a package that is right beats a package that is small.
+    if (actualStartSec == null) {
+      try { copyFileSync(s.sourcePath, out); actualStartSec = 0; }
+      catch (err) { return { error: 'Kopyalanamadı: ' + s.sourcePath + ' — ' + err.message }; }
+    }
+
+    segments.push({ relPath, actualStartSec, durationSec: await probeDurationSec(out) });
+    step();
+  }
+
+  const whole = [];
+  for (let i = 0; i < wholes.length; i++) {
+    const relPath = packageRelPath(segs.length + i, wholes[i].sourcePath);
+    try { copyFileSync(wholes[i].sourcePath, abs(relPath)); }
+    catch (err) { return { error: 'Kopyalanamadı: ' + wholes[i].sourcePath + ' — ' + err.message }; }
+    whole.push({ relPath });
+    step();
+  }
+
+  let bytes = 0;
+  for (const f of [...segments, ...whole]) {
+    try { bytes += statSync(abs(f.relPath)).size; } catch (_) {}
+  }
+  return { segments, whole, bytes };
+});
+
+ipcMain.handle('write-package-project', async (_e, destDir, content) => {
+  const file = path.join(destDir, 'proje.samet');
+  try { await writeFile(file, content, 'utf8'); return { ok: true, path: file }; }
+  catch (err) { return { ok: false, error: err.message }; }
 });
 
 ipcMain.handle('save-project', async (_e, content) => {

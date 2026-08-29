@@ -23,6 +23,56 @@ export function parseKeyframeTimes(stdout) {
 }
 
 /**
+ * Parse `packet=pts_time,dts_time,flags` rows into the keyframes among them,
+ * as { pts, dts } ascending by pts.
+ *
+ * Packaging needs both numbers. A cut is chosen against the PTS — that is where the
+ * picture is — but a stream copy is rebased on the first packet's DTS
+ * (-avoid_negative_ts make_zero). With B-frames the two differ by the reorder depth:
+ * measured on a 30fps h264 capture, 0.0667s, exactly two frames. Rebase a packaged
+ * project as if the copy began at the PTS and every clip lands two frames off.
+ *
+ * Packets, not frames: under `-skip_frame nokey` ffprobe reports a dts belonging to
+ * whatever packet it had most recently read, not to the frame it prints. On the test
+ * source that made the keyframe at pts 0 claim a dts of 3.93 — two keyframes away.
+ */
+export function parseKeyframePackets(stdout) {
+  return String(stdout || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((l) => l.split(','))
+    .filter((f) => (f[2] || '').includes('K'))
+    .map((f) => {
+      const pts = parseFloat(f[0]);
+      const dts = parseFloat(f[1]);
+      return { pts, dts: isFinite(dts) ? dts : pts };
+    })
+    .filter((p) => isFinite(p.pts))
+    .sort((a, b) => a.pts - b.pts);
+}
+
+/**
+ * Keyframes around `t`, as { pts, dts } pairs. [] on any failure.
+ *
+ * Reads a window rather than the whole file. Only the last keyframe at or before the
+ * cut matters, so scanning an 18-minute capture end to end to find one timestamp is
+ * waste — and that waste is what made "Orijinal (kopya)" look like an export that never
+ * starts. `-read_intervals` seeks to the keyframe before the window and reads forward.
+ */
+export function probeKeyframesNear(ffprobePath, file, t, { backSec = 15, spanSec = 20 } = {}) {
+  const from = Math.max(0, t - backSec);
+  return new Promise((resolve) => {
+    execFile(ffprobePath,
+      ['-v', 'error', '-select_streams', 'v:0',
+        '-show_entries', 'packet=pts_time,dts_time,flags', '-of', 'csv=p=0',
+        '-read_intervals', `${from}%+${spanSec}`, file],
+      { maxBuffer: 32 * 1024 * 1024 },
+      (err, stdout) => resolve(err ? [] : parseKeyframePackets(stdout)));
+  });
+}
+
+/**
  * Keyframe pts times of a file's first video stream. Resolves [] on any failure —
  * an empty list simply means "cannot prove a cut is aligned", which the caller
  * treats as re-encode.
