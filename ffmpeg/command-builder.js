@@ -965,13 +965,21 @@ function buildEncodeArgs(request, encoder) {
 
   // --- Audio-only path ---
   if (target.kind === 'audio') {
+    // Text clips still stretch the timeline — a caption outliving the last video clip
+    // has to leave silence behind it — so the length is measured before they are dropped.
     const timelineDur = Math.max(...clips.map((c) => c.startSec + effDur(c)));
+    // A text clip is a drawtext overlay: no source file, no audio. Walking it here made
+    // the build hand ffmpeg `-i undefined`, and the export died with "Error opening
+    // input file null." The composite path has always filtered them out; this one had
+    // not, and it went unnoticed until the segmented renderer began taking its sound
+    // from here, at which point any project with a caption stopped exporting.
+    const media = clips.filter((c) => c.type !== 'text');
     const inputArgs = [];
     const filterParts = [];
     const aLabels = [];
 
-    for (let i = 0; i < clips.length; i++) {
-      const c = clips[i];
+    for (let i = 0; i < media.length; i++) {
+      const c = media[i];
       if (c.type === 'image') {
         inputArgs.push(...imageInputArgs(c, effDur));
         continue;

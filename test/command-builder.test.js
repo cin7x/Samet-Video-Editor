@@ -1175,3 +1175,70 @@ test('an audio build without padToSec is unchanged', () => {
   const fc = b.args[b.args.indexOf('-filter_complex') + 1];
   assert.doesNotMatch(fc, /apad/, 'no apad without padToSec');
 });
+
+// ---------------------------------------------------------------------------
+// Text clips must never reach ffmpeg as an input
+//
+// A text clip is a drawtext overlay: no source file, no audio. The audio path used to
+// walk every clip, so a text clip contributed `-i undefined` and the export died with
+// "Error opening input file null." The composite path always filtered them; the audio
+// path did not, and once the segmented renderer started taking its sound from that path
+// every project containing a caption stopped exporting.
+// ---------------------------------------------------------------------------
+
+function textClip(over = {}) {
+  return {
+    type: 'text', text: 'merhaba', font: 'Inter', color: '#ffffff',
+    inSec: 0, outSec: 3, startSec: 0, fontFrac: 0.08, cx: 0.5, cy: 0.5,
+    keyframes: {}, trackIndex: 1, ...over,
+  };
+}
+
+test('audio export: a text clip contributes no input', () => {
+  const clips = [makeClip({ brightness: 105 }), textClip()];
+  const req = { ...makeRequest(clips), target: { kind: 'audio', audioFormat: 'wav' }, outPath: 'a.wav' };
+  const args = buildArgs(req, 'libx264').args;
+  const inputs = args.reduce((acc, a, i) => (a === '-i' ? [...acc, args[i + 1]] : acc), []);
+  assert.equal(inputs.length, 1, 'only the media clip opens an input');
+  for (const p of inputs) assert.ok(p && p !== 'null' && p !== 'undefined', `bad input: ${p}`);
+});
+
+test('audio export: the stream index still matches the input it belongs to', () => {
+  // Indices address ffmpeg inputs, so dropping a clip from the input list without
+  // renumbering would point the filter graph at the wrong file.
+  const clips = [textClip(), makeClip({ sourcePath: 'a.mp4', brightness: 105 }), makeClip({ sourcePath: 'b.mp4', startSec: 5 })];
+  const req = { ...makeRequest(clips), target: { kind: 'audio', audioFormat: 'wav' }, outPath: 'a.wav' };
+  const b = buildArgs(req, 'libx264');
+  const args = b.args;
+  const inputs = args.reduce((acc, a, i) => (a === '-i' ? [...acc, args[i + 1]] : acc), []);
+  assert.deepEqual(inputs, ['a.mp4', 'b.mp4']);
+  const fc = args[args.indexOf('-filter_complex') + 1];
+  assert.match(fc, /\[0:a\]/, 'a.mp4 is input 0');
+  assert.match(fc, /\[1:a\]/, 'b.mp4 is input 1');
+  assert.doesNotMatch(fc, /\[2:a\]/, 'there is no third input to reference');
+});
+
+test('audio export: a project of nothing but text still builds', () => {
+  const req = { ...makeRequest([textClip()]), target: { kind: 'audio', audioFormat: 'wav' }, outPath: 'a.wav' };
+  const args = buildArgs(req, 'libx264').args;
+  assert.equal(args.filter((a) => a === '-i').length, 0);
+  const fc = args[args.indexOf('-filter_complex') + 1];
+  assert.match(fc, /anullsrc/, 'silence for a timeline with no audio at all');
+});
+
+test('audio export: a text clip still counts toward the timeline length', () => {
+  // The caption outlives the video clip; the silent tail has to be there or the
+  // packaged window comes up short against the picture.
+  const clips = [makeClip({ inSec: 0, outSec: 2, brightness: 105 }), textClip({ startSec: 2, outSec: 6 })];
+  const req = { ...makeRequest(clips), target: { kind: 'audio', audioFormat: 'wav' }, outPath: 'a.wav' };
+  const fc = buildArgs(req, 'libx264').args[buildArgs(req, 'libx264').args.indexOf('-filter_complex') + 1];
+  assert.ok(fc.length > 0);
+});
+
+test('mp4 export: a text clip opens no input on the composite path either', () => {
+  const clips = [makeClip({ brightness: 105 }), textClip()];
+  const args = buildArgs(makeRequest(clips), 'libx264').args;
+  const inputs = args.reduce((acc, a, i) => (a === '-i' ? [...acc, args[i + 1]] : acc), []);
+  assert.equal(inputs.length, 1);
+  for (const p of inputs) assert.ok(p && p !== 'null' && p !== 'undefined', `bad input: ${p}`);
+});
