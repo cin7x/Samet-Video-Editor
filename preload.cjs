@@ -21,10 +21,10 @@ contextBridge.exposeInMainWorld('samet', {
   openProject: () => ipcRenderer.invoke('open-project'),
   // Which of these source paths are not on this machine (a project opened elsewhere).
   checkMedia: (paths) => ipcRenderer.invoke('check-media', paths),
-  // Packaging: project + the footage it uses, in one folder you can send to someone.
-  choosePackageDir: () => ipcRenderer.invoke('choose-package-dir'),
-  copyPackageMedia: (destDir, plan) => ipcRenderer.invoke('copy-package-media', destDir, plan),
-  writePackageProject: (destDir, content) => ipcRenderer.invoke('write-package-project', destDir, content),
+  // Packaging: project + the footage it uses, as one .zip you can send to someone.
+  choosePackageZip: () => ipcRenderer.invoke('choose-package-zip'),
+  packageCopy: (zipPath, plan) => ipcRenderer.invoke('package-copy', zipPath, plan),
+  packageFinish: (zipPath, staging, content) => ipcRenderer.invoke('package-finish', zipPath, staging, content),
   onPackageProgress: (cb) => ipcRenderer.on('package-progress', (_e, p) => cb(p)),
   analyzeAudio: (src) => ipcRenderer.invoke('analyze-audio', src),
   // "Samet ile aç" (Explorer right-click / file association): main sends the path.

@@ -504,6 +504,10 @@ function buildExportRequest(target, outPath, range) {
         startSec -= range.start;
       }
       clips.push({
+        // id: the builder keys its transition-run maps on the clip object itself, so it no
+        // longer needs this. Sent anyway because a request that cannot say which clip it
+        // describes is a bug waiting to be reintroduced, and it makes an export log readable.
+        id: c.id,
         sourcePath: c.sourcePath, type: c.type, inSec, outSec, startSec,
         speed: c.speed, volume: c.volume, muted: c.muted || !!track.muted, transform: c.transform,
         fadeIn: c.fadeIn || 0, fadeOut: c.fadeOut || 0,
@@ -932,13 +936,18 @@ if (document.fonts && document.fonts.ready) document.fonts.ready.then(fitBrandLo
 //
 // A .samet stores absolute source paths, so sending one to someone else sends nothing
 // they can open — the clips arrive named but empty. Packaging copies the footage the
-// edit actually uses next to the project file and writes the project with relative
-// paths, so the folder opens on any machine.
+// edit actually uses next to the project and writes the project with relative paths, so
+// the result opens on any machine.
+//
+// One .zip, chosen through a save dialog: the flow has to feel like saving, because
+// that is what the user is doing — making a file to send. Nothing is asked that only
+// the program could answer.
 //
 // Trimmed, not whole: a montage cut from 18-minute captures uses a few hundred megabytes
-// of a source that is tens of gigabytes. The pad is what the other person can still
-// stretch a cut into; past it they cannot, and that is the trade for a package that can
-// actually be sent.
+// of a source that runs to tens of gigabytes. PACKAGE_PAD_SEC of extra footage is kept
+// either side of every cut so the other person can still move one; past that they
+// cannot, and that is the price of a package that can actually be sent.
+const PACKAGE_PAD_SEC = 3;
 let packaging = false;
 
 async function doPackage() {
@@ -956,67 +965,36 @@ async function doPackage() {
     return;
   }
 
-  const padSec = await askPackagePad();
-  if (padSec == null) return;
-
-  const destDir = await window.samet.choosePackageDir();
-  if (!destDir) return;
+  const zipPath = await window.samet.choosePackageZip();
+  if (!zipPath) return;
 
   packaging = true;
   const dlg = openPackageProgress();
   try {
-    const plan = planPackage(clips, { padSec });
+    const plan = planPackage(clips, { padSec: PACKAGE_PAD_SEC });
     window.samet.onPackageProgress((p) => dlg.setProgress(p));
-    const resolved = await window.samet.copyPackageMedia(destDir, {
-      segments: plan.segments,
-      whole: plan.whole,
-    });
-    if (resolved.cancelled) { dlg.close(); return; }
-    if (resolved.error) { dlg.done({ ok: false, error: resolved.error }); return; }
+    const copied = await window.samet.packageCopy(zipPath, { segments: plan.segments, whole: plan.whole });
+    if (copied.cancelled) { dlg.close(); return; }
+    if (copied.error) { dlg.done({ ok: false, error: copied.error }); return; }
 
-    const packaged = repointProject(project(), plan, resolved);
-    const w = await window.samet.writePackageProject(destDir, serialize(packaged));
-    if (!w.ok) { dlg.done({ ok: false, error: w.error }); return; }
+    dlg.setStage(t('Sıkıştırılıyor…'));
+    const packaged = repointProject(project(), plan, copied);
+    const r = await window.samet.packageFinish(zipPath, copied.staging, serialize(packaged));
+    if (!r.ok) { dlg.done({ ok: false, error: r.error }); return; }
 
     dlg.done({
       ok: true,
-      path: w.path,
-      dir: destDir,
-      files: (resolved.segments || []).length + (resolved.whole || []).length,
-      bytes: resolved.bytes || 0,
+      path: r.path,
+      zipped: r.zipped,
+      zipError: r.zipError,
+      files: (copied.segments || []).length + (copied.whole || []).length,
+      bytes: r.bytes || copied.bytes || 0,
     });
   } catch (err) {
     dlg.done({ ok: false, error: String(err && err.message || err) });
   } finally {
     packaging = false;
   }
-}
-
-/** Ask how much room the other person gets around each cut. */
-function askPackagePad() {
-  return new Promise((resolve) => {
-    const back = document.createElement('div');
-    back.className = 'modal-back';
-    back.innerHTML = `
-      <div class="modal">
-        <div class="modal-head"><h3>${t('Projeyi paketle')}</h3><button id="x" class="icon-btn" title="${t('Kapat')}">✕</button></div>
-        <div class="pkg-body">
-          <p class="pkg-note">${t('Proje ve kullandığı görüntü tek klasöre çıkarılır. O klasörü gönderdiğiniz kişi kurguyu açar, izler ve düzenlemeye devam eder.')}</p>
-          <div class="label">${t('Kesim payı (saniye)')}</div>
-          <input id="pkg-pad" class="pkg-pad" type="number" min="0" max="60" step="1" value="3">
-          <p class="pkg-note">${t('Her klibin iki yanına bu kadar fazladan görüntü kopyalanır — karşı taraf kesimi bu kadar oynatabilir. Büyütmek paketi büyütür.')}</p>
-        </div>
-        <div class="exp-acts"><button id="go" class="btn primary">${t('Paketle')}</button></div>
-      </div>`;
-    document.body.appendChild(back);
-    const done = (v) => { back.remove(); resolve(v); };
-    back.querySelector('#x').onclick = () => done(null);
-    back.addEventListener('mousedown', (e) => { if (e.target === back) done(null); });
-    back.querySelector('#go').onclick = () => {
-      const n = Number(back.querySelector('#pkg-pad').value);
-      done(isFinite(n) && n >= 0 ? n : 3);
-    };
-  });
 }
 
 function openPackageProgress() {
@@ -1026,7 +1004,7 @@ function openPackageProgress() {
     <div class="modal exp-progress">
       <div class="exp-top">
         <span class="exp-spin"><svg viewBox="0 0 24 24"><circle class="exp-tr" cx="12" cy="12" r="9"/><circle class="exp-pg" cx="12" cy="12" r="9"/></svg></span>
-        <div><h3>${t('Paketleniyor')}</h3><div class="exp-sub">${t('Görüntü kopyalanıyor…')}</div></div>
+        <div><h3>${t('Paketleniyor')}</h3><div class="exp-sub" id="pkg-stage">${t('Görüntü kopyalanıyor…')}</div></div>
       </div>
       <div class="exp-barrow">
         <div class="exp-track exp-prep"><div class="exp-fill" id="pkg-fill"></div></div>
@@ -1049,6 +1027,14 @@ function openPackageProgress() {
       const lbl = back.querySelector('#pkg-pct');
       if (lbl) lbl.textContent = '%' + pct;
     },
+    setStage(text) {
+      const el = back.querySelector('#pkg-stage');
+      if (el) el.textContent = text;
+      // Zipping reports nothing, so go back to the indeterminate bar rather than
+      // freezing at 100% and looking stuck.
+      const trk = back.querySelector('.exp-track');
+      if (trk) trk.classList.add('exp-prep');
+    },
     close() { back.remove(); },
     done(res) {
       const m = back.querySelector('.modal');
@@ -1060,11 +1046,16 @@ function openPackageProgress() {
           <div class="exp-err"><p>${t('✗ Hata: ')}${String(res.error || '')}</p>
             <div class="exp-done-row"><button id="ok" class="btn small">${t('Tamam')}</button></div></div>`;
       } else {
+        const name = String(res.path || '').split(/[\\/]/).pop();
+        // A failed zip still leaves the staged folder, which works as a package.
+        const note = res.zipped
+          ? t('Bu dosyayı gönderin. Karşı taraf sağ tık → Tümünü çıkar yapıp içindeki proje.samet dosyasını açar.')
+          : t('Sıkıştırma yapılamadı, paket klasör olarak hazır. Klasörün tamamını gönderin.');
         m.innerHTML = `
           <div class="modal-head"><h3>${t('Paket hazır')}</h3><button id="x" class="icon-btn">✕</button></div>
           <div class="exp-err">
-            <p>${res.files} ${t('dosya')} · ${fmtSize(res.bytes)}<br>${String(res.dir || '')}</p>
-            <p class="pkg-note">${t('Bu klasörün tamamını gönderin. Karşı taraf içindeki proje.samet dosyasını açar.')}</p>
+            <p>${name} · ${res.files} ${t('dosya')} · ${fmtSize(res.bytes)}</p>
+            <p class="pkg-note">${note}</p>
             <div class="exp-done-row">
               <button id="reveal" class="btn small">${t('Klasörde göster')}</button>
               <button id="ok" class="btn small">${t('Tamam')}</button>

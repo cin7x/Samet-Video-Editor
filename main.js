@@ -591,25 +591,38 @@ ipcMain.handle('detect-encoder', async () => {
 //
 // A .samet carries absolute source paths, so sending one to someone else sends nothing
 // they can open. Packaging copies the used footage next to the project file and writes
-// the project with relative paths, so the whole folder opens anywhere.
+// the project with relative paths, so the whole thing opens anywhere.
+//
+// The result is a single .zip, chosen through a save dialog, because that is what
+// actually gets sent: a folder cannot be dropped into a chat window. It is staged as a
+// real folder first and zipped at the end — which also means a failed zip still leaves
+// a usable package behind rather than nothing.
 //
 // The copies are stream copies, snapped to a keyframe, so packaging is lossless and
 // runs at disk speed. The renderer plans what to copy (package-plan.js) and rebases the
 // clips afterwards; main only does the filesystem and ffmpeg work.
 
-ipcMain.handle('choose-package-dir', async () => {
-  const r = await dialog.showOpenDialog({
-    title: 'Paketin oluşturulacağı klasörü seçin',
-    properties: ['openDirectory', 'createDirectory'],
-    buttonLabel: 'Buraya paketle',
+ipcMain.handle('choose-package-zip', async () => {
+  const r = await dialog.showSaveDialog({
+    title: 'Paketi kaydet',
+    defaultPath: 'montaj-paket.zip',
+    filters: [{ name: 'Zip arşivi', extensions: ['zip'] }],
   });
-  return r.canceled || !r.filePaths[0] ? null : r.filePaths[0];
+  if (r.canceled || !r.filePath) return null;
+  return ensureOutputExt(r.filePath, 'zip');
 });
 
-ipcMain.handle('copy-package-media', async (e, destDir, plan) => {
+/** Staging folder for a package: a sibling of the zip, named after it. */
+function packageStagingDir(zipPath) {
+  const base = path.basename(zipPath).replace(/\.zip$/i, '') || 'paket';
+  return path.join(path.dirname(zipPath), base);
+}
+
+ipcMain.handle('package-copy', async (e, zipPath, plan) => {
   resetCancel();
-  const mediaDir = path.join(destDir, 'medya');
-  try { mkdirSync(mediaDir, { recursive: true }); }
+  const staging = packageStagingDir(zipPath);
+  const mediaDir = path.join(staging, 'medya');
+  try { rmSync(staging, { recursive: true, force: true }); mkdirSync(mediaDir, { recursive: true }); }
   catch (err) { return { error: 'Klasör oluşturulamadı: ' + err.message }; }
 
   const segs = plan.segments || [];
@@ -618,7 +631,7 @@ ipcMain.handle('copy-package-media', async (e, destDir, plan) => {
   let done = 0;
   const step = () => e.sender.send('package-progress', Math.round((++done / total) * 100));
 
-  const abs = (rel) => path.join(destDir, rel.split('/').join(path.sep));
+  const abs = (rel) => path.join(staging, rel.split('/').join(path.sep));
 
   const segments = [];
   for (let i = 0; i < segs.length; i++) {
@@ -663,13 +676,41 @@ ipcMain.handle('copy-package-media', async (e, destDir, plan) => {
   for (const f of [...segments, ...whole]) {
     try { bytes += statSync(abs(f.relPath)).size; } catch (_) {}
   }
-  return { segments, whole, bytes };
+  return { staging, segments, whole, bytes };
 });
 
-ipcMain.handle('write-package-project', async (_e, destDir, content) => {
-  const file = path.join(destDir, 'proje.samet');
-  try { await writeFile(file, content, 'utf8'); return { ok: true, path: file }; }
-  catch (err) { return { ok: false, error: err.message }; }
+/** PowerShell string literal: single-quoted, with internal quotes doubled. */
+function psLiteral(s) { return `'${String(s).replace(/'/g, "''")}'`; }
+
+/**
+ * Zip the staged folder. NoCompression because the payload is already-compressed video —
+ * deflating it again costs minutes and saves nothing. Windows PowerShell is used rather
+ * than a bundled zip library: the app is Windows-only and Compress-Archive is always there.
+ */
+function zipDirectory(dir, zipPath) {
+  return new Promise((resolve) => {
+    execFile('powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command',
+        `Compress-Archive -Path ${psLiteral(dir)} -DestinationPath ${psLiteral(zipPath)} -CompressionLevel NoCompression -Force`],
+      { maxBuffer: 8 * 1024 * 1024 },
+      (err, _out, stderr) => resolve(err ? { ok: false, error: String(stderr || err.message).trim() } : { ok: true }));
+  });
+}
+
+ipcMain.handle('package-finish', async (_e, zipPath, staging, content) => {
+  try { await writeFile(path.join(staging, 'proje.samet'), content, 'utf8'); }
+  catch (err) { return { ok: false, error: 'Proje yazılamadı: ' + err.message }; }
+
+  try { rmSync(zipPath, { force: true }); } catch (_) {}
+  const z = await zipDirectory(staging, zipPath);
+  if (!z.ok) {
+    // The folder is a working package on its own, so hand that back instead of failing.
+    return { ok: true, path: staging, zipped: false, zipError: z.error };
+  }
+  try { rmSync(staging, { recursive: true, force: true }); } catch (_) {}
+  let bytes = 0;
+  try { bytes = statSync(zipPath).size; } catch (_) {}
+  return { ok: true, path: zipPath, zipped: true, bytes };
 });
 
 ipcMain.handle('save-project', async (_e, content) => {
