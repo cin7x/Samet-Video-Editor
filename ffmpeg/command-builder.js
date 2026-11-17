@@ -373,9 +373,21 @@ function buildClipAudioChain(c, inputIdx) {
     const parts = atempoChain(speed);
     if (parts.length) chain += ',' + parts.map((f) => `atempo=${f}`).join(',');
   }
-  if (vol !== 1) chain += `,volume=${vol}`;
+  chain += volumeFilter(c);
   chain += audioFadeSuffix(c);
   return chain;
+}
+
+/**
+ * A clip's volume: keyframe-animated or static. Used by run and standalone clips alike —
+ * a clip inside a transition run used to drop its keyframes and play at the static level.
+ * After asetpts=PTS-STARTPTS, t is clip-local (0 = clip start).
+ */
+function volumeFilter(c) {
+  const kf = c.keyframes && c.keyframes.volume;
+  if (kf && kf.length > 0) return `,volume='${piecewiseExpr(kf, 't')}':eval=frame`;
+  const vol = c.volume || 1;
+  return vol !== 1 ? `,volume=${vol}` : '';
 }
 
 // ---------------------------------------------------------------------------
@@ -485,7 +497,7 @@ function resolveFps(clips, target) {
  * Build input args and video/audio filter chains for the compositing graph.
  * Handles transition runs (xfade/acrossfade) as well as independent clips.
  */
-function buildCompositeFilters(clips, { W, H }, { audio = true, fps = 30, decode = () => ['-hwaccel', 'auto'] } = {}) {
+function buildCompositeFilters(clips, { W, H }, { audio = true, fps = 30, decode = () => ['-hwaccel', 'auto'], minDurSec = 0 } = {}) {
   const timelineDur = Math.max(...clips.map((c) => c.startSec + effDur(c)));   // includes text clips
   // Text clips are pure drawtext overlays (no input/stream) applied after compositing.
   const textClips = clips.filter((c) => c.type === 'text').sort((a, b) => a.startSec - b.startSec);
@@ -517,6 +529,10 @@ function buildCompositeFilters(clips, { W, H }, { audio = true, fps = 30, decode
   for (let i = 0; i < clips.length; i++) clipInputIdx.set(clips[i], i);
 
   const filterParts = [];
+  // Audio chains are kept apart so the segmented renderer can take the sound graph alone
+  // (see the audio-only path's compositeAudio). Order inside filter_complex is free —
+  // labels connect the chains — so the normal build just appends them.
+  const audioParts = [];
   const vLabels = []; // { label, startSec, endSec, x, y }
   const aLabels = []; // '[aN]' strings
 
@@ -596,18 +612,18 @@ function buildCompositeFilters(clips, { W, H }, { audio = true, fps = 30, decode
         if (allHaveAudio && runAChains.length >= 2) {
           // Every clip in the run has audio → contiguous survivors → true acrossfade chain.
           let prevALabel = `[ra${runCounter}_0]`;
-          filterParts.push(runAChains[0].chain + prevALabel);
+          audioParts.push(runAChains[0].chain + prevALabel);
 
           for (let k = 1; k < runAChains.length; k++) {
             const nextALabel = `[ra${runCounter}_${k}]`;
-            filterParts.push(runAChains[k].chain + nextALabel);
+            audioParts.push(runAChains[k].chain + nextALabel);
             // D of the clip that *starts* this acrossfade (must exist for a run member k>=1).
             const D = runAChains[k].clipRef.transitionIn
               ? runAChains[k].clipRef.transitionIn.durationSec
               : 0.5;
             const isLastAcross = k === runAChains.length - 1;
             const outALabel = isLastAcross ? `[run_a${runCounter}]` : `[rax${runCounter}_${k}]`;
-            filterParts.push(
+            audioParts.push(
               `${prevALabel}${nextALabel}acrossfade=d=${D}:c1=tri:c2=tri${outALabel}`
             );
             prevALabel = outALabel;
@@ -615,7 +631,7 @@ function buildCompositeFilters(clips, { W, H }, { audio = true, fps = 30, decode
 
           const runStartMs = Math.round(runStart * 1000);
           const delayedALabel = `[runa${runCounter}]`;
-          filterParts.push(`[run_a${runCounter}]adelay=${runStartMs}:all=1${delayedALabel}`);
+          audioParts.push(`[run_a${runCounter}]adelay=${runStartMs}:all=1${delayedALabel}`);
           aLabels.push(delayedALabel);
         } else if (runAChains.length >= 1) {
           // Some clips were dropped (muted / ramp). Acrossfade-chaining the survivors would
@@ -625,12 +641,12 @@ function buildCompositeFilters(clips, { W, H }, { audio = true, fps = 30, decode
           const delayed = runAChains.map((a, idx) => {
             const lbl = `[runa${runCounter}_${idx}]`;
             const startMs = Math.round((runStart + (clipRunLocalStart.get(a.clipRef) || 0)) * 1000);
-            filterParts.push(a.chain + `,adelay=${startMs}:all=1${lbl}`);
+            audioParts.push(a.chain + `,adelay=${startMs}:all=1${lbl}`);
             return lbl;
           });
           if (delayed.length >= 2) {
             const outLbl = `[runa${runCounter}]`;
-            filterParts.push(`${delayed.join('')}amix=inputs=${delayed.length}:normalize=0${outLbl}`);
+            audioParts.push(`${delayed.join('')}amix=inputs=${delayed.length}:normalize=0${outLbl}`);
             aLabels.push(outLbl);
           } else {
             aLabels.push(delayed[0]);
@@ -723,6 +739,7 @@ function buildCompositeFilters(clips, { W, H }, { audio = true, fps = 30, decode
   // this is pixel-identical; it just skips the black generator + the overlay filter.
   const singleFastPath = (() => {
     if (clips.length !== 1 || textClips.length !== 0) return false;
+    if (minDurSec > timelineDur + 0.001) return false;   // needs a padded canvas behind it
     const c = clips[0];
     if (c.type !== 'video') return false;
     if ((c.startSec || 0) !== 0) return false;
@@ -747,7 +764,10 @@ function buildCompositeFilters(clips, { W, H }, { audio = true, fps = 30, decode
     // of all transition durations (the "lost last N seconds" on export). Use the real end of
     // the rendered content (compacted run ends + standalone/text clip ends) instead.
     const contentEnds = [...vLabels.map((v) => v.endSec), ...textClips.map((c) => c.startSec + effDur(c))];
-    const baseDur = contentEnds.length ? Math.max(...contentEnds) : timelineDur;
+    // minDurSec: a segmented window must come out exactly as long as the window, or a gap
+    // at its end vanishes and every later window plays early. The single pass needs none
+    // of this — the next clip's own start time holds the gap open.
+    const baseDur = Math.max(contentEnds.length ? Math.max(...contentEnds) : timelineDur, minDurSec);
     filterParts.push(`color=c=black:s=${W}x${H}:r=${fps}:d=${baseDur}[base]`);
     if (vLabels.length === 0) {
       filterParts.push(`[base]null[vout]`);
@@ -801,17 +821,9 @@ function buildCompositeFilters(clips, { W, H }, { audio = true, fps = 30, decode
         const parts = atempoChain(speed);
         if (parts.length) chain += ',' + parts.map((f) => `atempo=${f}`).join(',');
       }
-      // Volume: keyframe-animated or static
-      const hasVolKf = c.keyframes && c.keyframes.volume && c.keyframes.volume.length > 0;
-      if (hasVolKf) {
-        // After asetpts=PTS-STARTPTS, t is local time (0 = clip start), so use t directly.
-        const exprV = piecewiseExpr(c.keyframes.volume, 't');
-        chain += `,volume='${exprV}':eval=frame`;
-      } else if (vol !== 1) {
-        chain += `,volume=${vol}`;
-      }
+      chain += volumeFilter(c);
       chain += audioFadeSuffix(c) + `,adelay=${Math.round(START * 1000)}:all=1[a${i}]`;
-      filterParts.push(chain);
+      audioParts.push(chain);
       aLabels.push(`[a${i}]`);
     }
 
@@ -819,10 +831,10 @@ function buildCompositeFilters(clips, { W, H }, { audio = true, fps = 30, decode
       // aresample=async=1 regenerates monotonic timestamps — without it, adelay/amix
       // can emit a NOPTS packet at EOF → "non monotonic dts to muxer" (aac) failure,
       // seen when a detached-audio clip is on the timeline.
-      filterParts.push(`${aLabels.join('')}amix=inputs=${aLabels.length}:normalize=0,aresample=async=1:first_pts=0[aout]`);
+      audioParts.push(`${aLabels.join('')}amix=inputs=${aLabels.length}:normalize=0,aresample=async=1:first_pts=0[aout]`);
       hasAudio = true;
     } else if (aLabels.length === 1) {
-      filterParts.push(`${aLabels[0]}aresample=async=1:first_pts=0[aout]`);
+      audioParts.push(`${aLabels[0]}aresample=async=1:first_pts=0[aout]`);
       hasAudio = true;
     }
   }
@@ -844,7 +856,7 @@ function buildCompositeFilters(clips, { W, H }, { audio = true, fps = 30, decode
   // Any clip that introduced an alpha channel (opacity) means the video may carry
   // alpha (argb/yuva) — nvenc only accepts yuv420p, so the caller must flatten.
   const usedAlpha = vLabels.some((v) => v.hasOpacity);
-  return { inputArgs, filterParts, hasAudio, usedAlpha, videoOut, textFiles };
+  return { inputArgs, filterParts: [...filterParts, ...audioParts], audioParts, hasAudio, usedAlpha, videoOut, textFiles };
 }
 
 // ---------------------------------------------------------------------------
@@ -932,7 +944,7 @@ function buildEncodeArgs(request, encoder) {
 
   // --- GIF path ---
   if (target.kind === 'gif') {
-    const { inputArgs, filterParts, videoOut, textFiles } = buildCompositeFilters(clips, dims, { audio: false, fps, decode });
+    const { inputArgs, filterParts, videoOut, textFiles } = buildCompositeFilters(clips, dims, { audio: false, fps, decode, minDurSec: request.padVideoToSec || 0 });
 
     // Quality → palette size + dither. Fewer colors + ordered dither = smaller file;
     // 256 colors + error-diffusion (sierra2_4a) = best gradients but largest.
@@ -967,56 +979,28 @@ function buildEncodeArgs(request, encoder) {
   if (target.kind === 'audio') {
     // Text clips still stretch the timeline — a caption outliving the last video clip
     // has to leave silence behind it — so the length is measured before they are dropped.
-    const timelineDur = Math.max(...clips.map((c) => c.startSec + effDur(c)));
-    // A text clip is a drawtext overlay: no source file, no audio. Walking it here made
-    // the build hand ffmpeg `-i undefined`, and the export died with "Error opening
-    // input file null." The composite path has always filtered them out; this one had
-    // not, and it went unnoticed until the segmented renderer began taking its sound
-    // from here, at which point any project with a caption stopped exporting.
-    const media = clips.filter((c) => c.type !== 'text');
-    const inputArgs = [];
-    const filterParts = [];
-    const aLabels = [];
-
-    for (let i = 0; i < media.length; i++) {
-      const c = media[i];
-      if (c.type === 'image') {
-        inputArgs.push(...imageInputArgs(c, effDur));
-        continue;
-      }
-      inputArgs.push(...(wantInputSeek(c) ? ['-ss', String(c.inSec)] : []), '-i', c.sourcePath);
-      if (c.muted) continue;
-      if (hasSpeedKf(c)) continue; // S1: no ramp audio in any path
-
-      const START = c.startSec;
-      const speed = c.speed || 1;
-      const vol = c.volume || 1;
-
-      let chain = `[${i}:a]${audioTrim(c)},asetpts=PTS-STARTPTS`;
-      if (speed !== 1) {
-        const parts = atempoChain(speed);
-        if (parts.length) chain += ',' + parts.map((f) => `atempo=${f}`).join(',');
-      }
-      if (vol !== 1) chain += `,volume=${vol}`;
-      chain += audioFadeSuffix(c) + `,adelay=${Math.round(START * 1000)}:all=1[a${i}]`;
-      filterParts.push(chain);
-      aLabels.push(`[a${i}]`);
-    }
-
-    let fc;
-    if (aLabels.length >= 2) {
-      filterParts.push(`${aLabels.join('')}amix=inputs=${aLabels.length}:normalize=0,aresample=async=1:first_pts=0[aout]`);
-      fc = filterParts.join(';');
-    } else if (aLabels.length === 1) {
-      filterParts.push(`${aLabels[0]}aresample=async=1:first_pts=0[aout]`);
-      fc = filterParts.join(';');
-    } else {
-      fc = `anullsrc=r=44100:cl=stereo:d=${timelineDur}[aout]`;
-    }
+    // padToSec is a floor: a segmented window can hold no clips at all (a gap longer than
+    // a window), and Math.max() of nothing is -Infinity, which anullsrc refuses.
+    const timelineDur = Math.max(request.padToSec || 0, ...clips.map((c) => c.startSec + effDur(c)));
+    // The sound is the composite graph's own audio — the very chains the MP4 export mixes —
+    // so an MP3/WAV export and a segmented window's sound both match the MP4 exactly:
+    // transition crossfades, volume keyframes, detached audio and all. This path used to
+    // build its own simpler chains that knew neither transitions nor volume keyframes.
+    // Inputs come from the same build so stream indices line up; their video streams are
+    // never connected to anything, so ffmpeg does not decode them. Text clips have no
+    // source and the composite build drops them (they used to reach ffmpeg as
+    // `-i undefined`). The canvas size only shapes the unused video chains.
+    const comp = buildCompositeFilters(clips, { W: 16, H: 16 }, { audio: true, fps: resolveFps(clips, target), decode: () => [] });
+    const inputArgs = comp.inputArgs;
+    let fc = comp.hasAudio ? comp.audioParts.join(';') : `anullsrc=r=48000:cl=stereo:d=${timelineDur}[aout]`;
 
     const isWav = target.audioFormat === 'wav';
     const codec = isWav ? 'pcm_s16le' : 'libmp3lame';
-    const audioArgs = isWav ? [] : ['-b:a', '192k'];
+    // WAV is what the segmented renderer joins with `-c copy`, and that reads every file at
+    // the first file's rate — so every window has to come out in one format. Game footage
+    // is 48 kHz, a silent window (anullsrc) and most added music are 44.1 kHz; left to the
+    // sources, a joined track played at the wrong speed and drifted seconds off the picture.
+    const audioArgs = isWav ? ['-ar', '48000', '-ac', '2'] : ['-b:a', '192k'];
 
     // padToSec: the segmented renderer asks for exactly one window's worth of audio.
     // A window whose clips fall silent before its end would otherwise produce a short
@@ -1050,7 +1034,7 @@ function buildEncodeArgs(request, encoder) {
   // -c copy would leak the encoder's ~1024-sample priming delay at every seam, and a
   // long montage has enough seams for that to drift audibly against the picture.
   const wantAudio = !request.videoOnly;
-  const { inputArgs, filterParts, hasAudio, usedAlpha, videoOut, textFiles } = buildCompositeFilters(clips, dims, { audio: wantAudio, fps, decode });
+  const { inputArgs, filterParts, hasAudio, usedAlpha, videoOut, textFiles } = buildCompositeFilters(clips, dims, { audio: wantAudio, fps, decode, minDurSec: request.padVideoToSec || 0 });
   let fc = filterParts.join(';');
   let vmap = videoOut;
   // Flatten any alpha (opacity) to yuv420p in-graph so nvenc accepts it (the
@@ -1084,4 +1068,4 @@ export function buildArgs(request, encoder) {
   return buildEncodeArgs(request, encoder);
 }
 
-export const _internal = { CONCAT_PLACEHOLDER, atempoChain, qualityArgs, piecewiseExpr, effDur, escapeConcatPath };
+export const _internal = { CONCAT_PLACEHOLDER, atempoChain, qualityArgs, piecewiseExpr, effDur, escapeConcatPath, resolveFps };

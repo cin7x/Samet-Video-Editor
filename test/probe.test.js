@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseProbe } from '../ffmpeg/probe.js';
+import { parseProbe, parseStreams } from '../ffmpeg/probe.js';
 
 const JSON_OUT = JSON.stringify({
   streams: [
@@ -109,4 +109,24 @@ test('parseProbe: degenerate SAR ("0:1") is ignored', () => {
 test('parseProbe throws when no streams at all', () => {
   const bad = JSON.stringify({ streams: [], format: {} });
   assert.throws(() => parseProbe(bad));
+});
+
+test('parseStreams reads per-stream durations, so a short audio track is visible', () => {
+  // The mp4 format duration is the longer stream; the segmented export check needs each.
+  const json = JSON.stringify({
+    format: { duration: '22.033333' },
+    streams: [
+      { codec_type: 'video', codec_name: 'h264', profile: 'Main', level: 41, width: 1920, height: 1080, pix_fmt: 'yuv420p', r_frame_rate: '60/1', extradata_hash: 'CRC32:1', duration: '22.033333' },
+      { codec_type: 'audio', codec_name: 'aac', sample_rate: '44100', channels: 2, extradata_hash: 'CRC32:2', duration: '17.680000' },
+    ],
+  });
+  const s = parseStreams(json);
+  assert.deepEqual(s.video, { codec: 'h264', profile: 'Main', level: 41, width: 1920, height: 1080, pixFmt: 'yuv420p', frameRate: '60/1', extradataHash: 'CRC32:1', durationSec: 22.033333 });
+  assert.deepEqual(s.audio, { codec: 'aac', sampleRate: 44100, channels: 2, extradataHash: 'CRC32:2', durationSec: 17.68 });
+});
+
+test('parseStreams falls back to the format duration and reports a missing stream as null', () => {
+  const s = parseStreams(JSON.stringify({ format: { duration: '5.0' }, streams: [{ codec_type: 'audio', codec_name: 'pcm_s16le', sample_rate: '48000', channels: 2 }] }));
+  assert.equal(s.video, null);
+  assert.equal(s.audio.durationSec, 5);
 });

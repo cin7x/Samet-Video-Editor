@@ -59,3 +59,44 @@ export function probeMedia(ffprobePath, file) {
       });
   });
 }
+
+/**
+ * Stream parameters of a rendered file — what the segmented renderer compares before a
+ * `-c copy` join and checks after it. Stream duration first: in an mp4 the format
+ * duration is the longer of the two streams, which would hide a short audio track.
+ */
+export function parseStreams(jsonString) {
+  const data = JSON.parse(jsonString);
+  const streams = data.streams || [];
+  const formatDur = parseFloat(data.format?.duration || '0') || 0;
+  const dur = (s) => { const n = parseFloat(s.duration); return Number.isFinite(n) && n > 0 ? n : formatDur; };
+  const v = streams.find((s) => s.codec_type === 'video');
+  const a = streams.find((s) => s.codec_type === 'audio');
+  return {
+    video: v ? {
+      codec: v.codec_name, profile: v.profile, level: v.level,
+      width: v.width, height: v.height, pixFmt: v.pix_fmt, frameRate: v.r_frame_rate,
+      extradataHash: v.extradata_hash, durationSec: dur(v),
+    } : null,
+    audio: a ? {
+      codec: a.codec_name, sampleRate: parseInt(a.sample_rate, 10) || 0,
+      channels: a.channels || 0, extradataHash: a.extradata_hash, durationSec: dur(a),
+    } : null,
+  };
+}
+
+/**
+ * probeStreams resolves null rather than rejecting: an unreadable file is an answer.
+ * -show_data_hash adds a checksum of each stream's extradata (SPS/PPS, av1C, AudioSpecificConfig),
+ * which is what a stream-copy join carries over from the first file only.
+ */
+export function probeStreams(ffprobePath, file) {
+  return new Promise((resolve) => {
+    execFile(ffprobePath,
+      ['-v', 'quiet', '-print_format', 'json', '-show_data_hash', 'CRC32', '-show_format', '-show_streams', file],
+      (err, stdout) => {
+        if (err) return resolve(null);
+        try { resolve(parseStreams(stdout)); } catch (_) { resolve(null); }
+      });
+  });
+}

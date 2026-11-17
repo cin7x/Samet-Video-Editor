@@ -1164,6 +1164,28 @@ test('padToSec pads the audio pass to exactly the window length', () => {
   assert.ok(tIdx < b.args.length - 1, '-t is an output option, before the file');
 });
 
+test('WAV audio is pinned to 48 kHz stereo so window files can be concatenated', () => {
+  // The segmented renderer joins window WAVs with `-c copy`, which reads every file at
+  // the first file's rate. A silent window (anullsrc) used to come out at 44.1 kHz while
+  // game footage is 48 kHz, and added music is often 44.1 kHz: the joined track played at
+  // the wrong speed and ended seconds early or late against the picture.
+  const withSound = buildArgs({
+    ...makeRequest([makeClip({ outSec: 2 })], {}, {}),
+    target: { kind: 'audio', audioFormat: 'wav' }, padToSec: 2, outPath: 'seg.wav',
+  }, 'libx264').args;
+  const silent = buildArgs({
+    ...makeRequest([makeClip({ outSec: 2, muted: true })], {}, {}),
+    target: { kind: 'audio', audioFormat: 'wav' }, padToSec: 2, outPath: 'seg.wav',
+  }, 'libx264').args;
+  for (const [label, args] of [['with sound', withSound], ['silent', silent]]) {
+    const ar = args.indexOf('-ar');
+    const ac = args.indexOf('-ac');
+    assert.ok(ar > 0 && args[ar + 1] === '48000', `${label}: -ar 48000 expected`);
+    assert.ok(ac > 0 && args[ac + 1] === '2', `${label}: -ac 2 expected`);
+    assert.ok(ar > args.lastIndexOf('-i') && ac > args.lastIndexOf('-i'), `${label}: output options, after the inputs`);
+  }
+});
+
 test('an audio build without padToSec is unchanged', () => {
   const req = {
     ...makeRequest([makeClip()], {}, {}),
@@ -1241,4 +1263,42 @@ test('mp4 export: a text clip opens no input on the composite path either', () =
   const inputs = args.reduce((acc, a, i) => (a === '-i' ? [...acc, args[i + 1]] : acc), []);
   assert.equal(inputs.length, 1);
   for (const p of inputs) assert.ok(p && p !== 'null' && p !== 'undefined', `bad input: ${p}`);
+});
+
+// ---------------------------------------------------------------------------
+// Volume keyframes inside a transition run, and the audio export
+//
+// The preview applies a clip's volume keyframes wherever the clip sits. The export only
+// read them for clips outside a transition run, and the audio-only export (MP3/WAV) not
+// at all — nor did it know transitions, so its crossfades and timing differed from the
+// MP4's sound.
+// ---------------------------------------------------------------------------
+
+function runClips(over = {}) {
+  return [
+    makeClip({ sourcePath: 'a.mp4', startSec: 0, inSec: 0, outSec: 3, durationSec: 10 }),
+    makeClip({ sourcePath: 'b.mp4', startSec: 3, inSec: 0, outSec: 3, durationSec: 10,
+      transitionIn: { type: 'fade', durationSec: 0.5 }, ...over }),
+  ];
+}
+
+test('volume keyframes apply to a clip inside a transition run', () => {
+  const clips = runClips({ keyframes: { volume: [{ t: 0, v: 0 }, { t: 3, v: 1 }] } });
+  const fc = buildArgs(makeRequest(clips), 'libx264').args;
+  const graph = fc[fc.indexOf('-filter_complex') + 1];
+  assert.match(graph, /\[1:a\][^;]*volume='/, 'the run clip must carry its volume expression');
+  assert.match(graph, /acrossfade/, 'still crossfaded');
+});
+
+test('audio export crossfades a transition run like the MP4 does', () => {
+  const req = { ...makeRequest(runClips(), { kind: 'audio', audioFormat: 'mp3' }), outPath: 'a.mp3' };
+  const args = buildArgs(req, 'libx264').args;
+  assert.match(args[args.indexOf('-filter_complex') + 1], /acrossfade/);
+});
+
+test('audio export applies volume keyframes', () => {
+  const clips = [makeClip({ keyframes: { volume: [{ t: 0, v: 0 }, { t: 5, v: 1 }] } })];
+  const req = { ...makeRequest(clips, { kind: 'audio', audioFormat: 'mp3' }), outPath: 'a.mp3' };
+  const args = buildArgs(req, 'libx264').args;
+  assert.match(args[args.indexOf('-filter_complex') + 1], /volume='/);
 });
