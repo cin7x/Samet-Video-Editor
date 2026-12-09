@@ -21,10 +21,16 @@ function displayDims(v) {
   return { width: dw, height: dh };
 }
 
+// Cover art (an mp3's embedded thumbnail, an mkv/mp4 cover image) is listed as a video
+// stream with disposition.attached_pic = 1: one still frame, r_frame_rate 90000/1. It is
+// not footage. Taken for one, a downloaded sound effect imported as a 300x300 "video" —
+// in the Media tab instead of Audio, and a black video clip on the timeline.
+const isCoverArt = (s) => !!(s.disposition && s.disposition.attached_pic);
+
 export function parseProbe(jsonString) {
   const data = JSON.parse(jsonString);
   const streams = data.streams || [];
-  const v = streams.find((s) => s.codec_type === 'video');
+  const v = streams.find((s) => s.codec_type === 'video' && !isCoverArt(s));
   const a = streams.find((s) => s.codec_type === 'audio');
   const durationSec = parseFloat(data.format?.duration || '0');
   if (v) {

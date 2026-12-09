@@ -130,3 +130,52 @@ test('parseStreams falls back to the format duration and reports a missing strea
   assert.equal(s.video, null);
   assert.equal(s.audio.durationSec, 5);
 });
+
+// An mp3 downloaded from a converter site usually carries its thumbnail as cover art.
+// ffprobe lists that picture as a video stream flagged attached_pic (measured on a real
+// file: mjpeg 300x300, r_frame_rate 90000/1, avg_frame_rate 0/0). parseProbe took it for
+// footage: the sound landed in the Media tab as a 300x300 "video", the Audio tab said
+// "Ses dosyası yok.", and on the timeline it became a black video clip.
+const COVER_ART_MP3 = JSON.stringify({
+  streams: [
+    { codec_type: 'audio', codec_name: 'mp3', sample_rate: '44100', channels: 2, disposition: { attached_pic: 0 } },
+    { codec_type: 'video', codec_name: 'mjpeg', width: 300, height: 300, r_frame_rate: '90000/1', avg_frame_rate: '0/0', disposition: { attached_pic: 1 } },
+  ],
+  format: { duration: '3.0' },
+});
+
+test('parseProbe: an mp3 with cover art is audio, not a 300x300 video', () => {
+  const r = parseProbe(COVER_ART_MP3);
+  assert.equal(r.type, 'audio');
+  assert.equal(r.codec, 'mp3');
+  assert.equal(r.width, 0);
+  assert.equal(r.fps, 0);
+  assert.equal(r.sampleRate, 44100);
+  assert.ok(Math.abs(r.durationSec - 3) < 0.001);
+});
+
+test('parseProbe: a video whose cover art comes first still reads the real picture', () => {
+  // mkv/mp4 can carry a cover image too, and it may be listed before the footage.
+  const json = JSON.stringify({
+    streams: [
+      { codec_type: 'video', codec_name: 'mjpeg', width: 600, height: 600, r_frame_rate: '90000/1', disposition: { attached_pic: 1 } },
+      { codec_type: 'video', codec_name: 'h264', width: 1920, height: 1080, r_frame_rate: '60/1', avg_frame_rate: '60/1', disposition: { attached_pic: 0 } },
+      { codec_type: 'audio', codec_name: 'aac' },
+    ],
+    format: { duration: '10.0' },
+  });
+  const r = parseProbe(json);
+  assert.equal(r.type, 'video');
+  assert.equal(r.codec, 'h264');
+  assert.equal(r.width, 1920);
+  assert.equal(r.fps, 60);
+  assert.equal(r.hasAudio, true);
+});
+
+test('parseProbe: cover art alone (no sound, no footage) is still refused', () => {
+  const json = JSON.stringify({
+    streams: [{ codec_type: 'video', codec_name: 'mjpeg', width: 300, height: 300, disposition: { attached_pic: 1 } }],
+    format: { duration: '0' },
+  });
+  assert.throws(() => parseProbe(json));
+});

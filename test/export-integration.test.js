@@ -890,3 +890,38 @@ test('silent source + music on another track → mp4 carries the music', { skip:
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// A downloaded sound effect usually embeds its thumbnail as cover art (a video stream
+// flagged attached_pic). Probed as audio now, it reaches the builder as an audio clip;
+// the cover stream is never connected, so the export must neither decode nor show it.
+test('mp3 with cover art as an audio clip → mp4 carries its sound', { skip: SKIP }, async () => {
+  const { probeMedia } = await import('../ffmpeg/probe.js');
+  const dir = mkdtempSync(path.join(tmpdir(), 'samet-cover-'));
+  try {
+    const s = makeSilentVideo(dir, 's.mp4', { dur: 3 });
+    const plain = path.join(dir, 'plain.mp3');
+    const cover = path.join(dir, 'cover.jpg');
+    const sfx = path.join(dir, 'sfx.mp3');
+    execFileSync(FFMPEG, ['-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'sine=frequency=700:duration=2', '-c:a', 'libmp3lame', plain]);
+    execFileSync(FFMPEG, ['-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=orange:s=300x300:d=1', '-frames:v', '1', cover]);
+    execFileSync(FFMPEG, ['-y', '-loglevel', 'error', '-i', plain, '-i', cover, '-map', '0:a', '-map', '1:v',
+      '-c', 'copy', '-disposition:v', 'attached_pic', '-id3v2_version', '3', sfx]);
+
+    const p = await probeMedia(path.join(__dirname, '..', 'resources', 'ffmpeg', 'ffprobe.exe'), sfx);
+    assert.equal(p.type, 'audio', 'cover art must not make the file a video');
+
+    const out = path.join(dir, 'out.mp4');
+    const clips = [
+      makeClip({ sourcePath: s, trackIndex: 0, hasAudio: false }),
+      makeClip({ sourcePath: sfx, type: 'audio', trackIndex: 1, startSec: 0.5, outSec: 2, durationSec: p.durationSec, codec: p.codec, width: 0, height: 0, fps: 0 }),
+    ];
+    const build = buildArgs({ ...makeRequest(clips), outPath: out }, 'libx264');
+    const fc = build.args[build.args.indexOf('-filter_complex') + 1];
+    assert.doesNotMatch(fc, /\[1:v\]/, 'the cover stream is never part of the picture');
+    const { r } = runBuild(build, out);
+    assertSuccess(r, out, 'cover-art mp3');
+    assert.equal(audioStreamCount(out), 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
