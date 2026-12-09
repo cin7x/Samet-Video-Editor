@@ -62,3 +62,43 @@ test('summarizeFfmpegError handles empty stderr', () => {
   assert.equal(summarizeFfmpegError(''), '');
   assert.equal(summarizeFfmpegError(null), '');
 });
+
+// ---------------------------------------------------------------------------
+// A filter graph that reads a stream its source does not have (a video recorded without
+// sound asked for `[0:a]`). ffmpeg names the cause on one line that embeds the WHOLE graph,
+// then prints a generic consequence. The dialog showed only the consequence:
+//   "Error binding filtergraph inputs/outputs: Invalid argument"
+// ---------------------------------------------------------------------------
+
+const GRAPH = '[0:v]trim=start=0:end=2,setpts=PTS-STARTPTS[v0];[0:a]atrim=start=0:end=2,asetpts=PTS-STARTPTS[a0];[a0]aresample=async=1:first_pts=0[aout]';
+const NO_AUDIO_STDERR = `Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'C:\clips\silent.mp4':
+  Stream #0:0[0x1](und): Video: h264 (High), yuv420p, 1920x1080, 60 fps
+[fc#0 @ 0000019cfa333040] Stream specifier ':a' in filtergraph description ${GRAPH} matches no streams.
+Error binding filtergraph inputs/outputs: Invalid argument`;
+
+test('summarizeFfmpegError names a missing audio stream in words, before the generic line', () => {
+  const lines = summarizeFfmpegError(NO_AUDIO_STDERR).split('\n');
+  assert.match(lines[0], /ses akışı yok/);
+  assert.match(lines[0], /':a'/, 'keeps the ffmpeg specifier for a bug report');
+  assert.match(lines[1], /Error binding filtergraph/);
+});
+
+test('summarizeFfmpegError drops the embedded filter graph from that line', () => {
+  const s = summarizeFfmpegError(NO_AUDIO_STDERR);
+  assert.doesNotMatch(s, /atrim|aresample|filtergraph description/);
+});
+
+test('summarizeFfmpegError names a missing video stream too', () => {
+  const s = summarizeFfmpegError(NO_AUDIO_STDERR.replace("':a'", "':v'"));
+  assert.match(s.split('\n')[0], /görüntü akışı yok/);
+});
+
+test('summarizeFfmpegError still explains the line when the stderr tail cut its head off', () => {
+  // runFfmpeg keeps the last 4000 characters; a real project's graph is longer than that,
+  // so only the end of the cause line survives.
+  const cut = NO_AUDIO_STDERR.slice(NO_AUDIO_STDERR.indexOf('[a0]aresample'));
+  const lines = summarizeFfmpegError(cut).split('\n');
+  assert.match(lines[0], /akış/);
+  assert.doesNotMatch(lines[0], /aresample/);
+  assert.match(lines[1], /Error binding filtergraph/);
+});
