@@ -767,3 +767,126 @@ test('case 18: quality:small output is smaller than quality:high for same clip',
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ============================================================
+// Regression: a source with NO audio stream (a capture recorded with sound off,
+// a screen recording, a silent download). The builder used to ask for `[N:a]` from
+// it anyway, and ffmpeg refused the whole graph before encoding a single frame:
+//   Stream specifier ':a' in filtergraph description ... matches no streams.
+//   Error binding filtergraph inputs/outputs: Invalid argument
+// The preview plays such a clip silently, so the export must too.
+// ============================================================
+
+/** Video-only test source: testsrc, no audio stream at all. */
+function makeSilentVideo(dir, name, { dur = 3, fps = 30 } = {}) {
+  const p = path.join(dir, name);
+  execFileSync(FFMPEG, [
+    '-y', '-loglevel', 'error',
+    '-f', 'lavfi', '-i', `testsrc=duration=${dur}:size=${W}x${H}:rate=${fps}`,
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+    p,
+  ]);
+  return p;
+}
+
+/** Number of audio streams in a rendered file. */
+function audioStreamCount(file) {
+  const out = execFileSync(
+    path.join(__dirname, '..', 'resources', 'ffmpeg', 'ffprobe.exe'),
+    ['-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', file],
+    { encoding: 'utf8' });
+  return out.trim() ? out.trim().split(/\r?\n/).length : 0;
+}
+
+test('silent source alone → mp4 exports with no audio stream', { skip: SKIP }, () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'samet-silent1-'));
+  try {
+    const s = makeSilentVideo(dir, 's.mp4', { dur: 3 });
+    const out = path.join(dir, 'out.mp4');
+    // Tail trim → encode path (the copy path never builds a filter graph).
+    const clips = [makeClip({ sourcePath: s, inSec: 0, outSec: 2, durationSec: 3, hasAudio: false })];
+    const build = buildArgs({ ...makeRequest(clips), outPath: out }, 'libx264');
+    assert.equal(build.mode, 'encode');
+    const { r } = runBuild(build, out);
+    assertSuccess(r, out, 'silent source alone');
+    assert.equal(audioStreamCount(out), 0, 'nothing to mix → no audio stream');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('silent source next to a sound source → mp4 keeps the sound clip\'s audio', { skip: SKIP }, () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'samet-silent2-'));
+  try {
+    const s = makeSilentVideo(dir, 's.mp4', { dur: 3 });
+    const a = makeVideo(dir, 'a.mp4', { dur: 3 });
+    const out = path.join(dir, 'out.mp4');
+    const clips = [
+      makeClip({ sourcePath: s, startSec: 0, hasAudio: false }),
+      makeClip({ sourcePath: a, startSec: 3 }),
+    ];
+    const build = buildArgs({ ...makeRequest(clips), outPath: out }, 'libx264');
+    assert.equal(build.mode, 'encode', 'mixed audio presence forces the encode path');
+    const { r } = runBuild(build, out);
+    assertSuccess(r, out, 'silent + sound');
+    assert.equal(audioStreamCount(out), 1, 'the sound clip still reaches the output');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('silent source inside a transition run → mp4 exports', { skip: SKIP }, () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'samet-silent3-'));
+  try {
+    const a = makeVideo(dir, 'a.mp4', { dur: 3 });
+    const s = makeSilentVideo(dir, 's.mp4', { dur: 3 });
+    const out = path.join(dir, 'out.mp4');
+    const clips = [
+      makeClip({ sourcePath: a, startSec: 0 }),
+      makeClip({ sourcePath: s, startSec: 3, hasAudio: false, transitionIn: { type: 'fade', durationSec: 0.5 } }),
+    ];
+    const build = buildArgs({ ...makeRequest(clips), outPath: out }, 'libx264');
+    const { r } = runBuild(build, out);
+    assertSuccess(r, out, 'silent clip in a run');
+    assert.equal(audioStreamCount(out), 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('silent source → wav export renders silence instead of failing', { skip: SKIP }, () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'samet-silent4-'));
+  try {
+    const s = makeSilentVideo(dir, 's.mp4', { dur: 3 });
+    const out = path.join(dir, 'out.wav');
+    const clips = [makeClip({ sourcePath: s, hasAudio: false })];
+    const build = buildArgs({ ...makeRequest(clips, { kind: 'audio', audioFormat: 'wav' }), outPath: out }, 'libx264');
+    const { r } = runBuild(build, out);
+    assertSuccess(r, out, 'silent source wav');
+    assert.ok(Math.abs(probeDur(out) - 3) < 0.1, `expected ~3s of silence, got ${probeDur(out)}s`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// The natural workaround once that error shows up — give the silent clip some sound by
+// dropping music on another track — failed the same way: the music adds a working `[1:a]`
+// but the silent clip's `[0:a]` was still in the graph.
+test('silent source + music on another track → mp4 carries the music', { skip: SKIP }, () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'samet-silent5-'));
+  try {
+    const s = makeSilentVideo(dir, 's.mp4', { dur: 4 });
+    const music = makeAudio(dir, 'music.m4a', { dur: 3 });
+    const out = path.join(dir, 'out.mp4');
+    const clips = [
+      makeClip({ sourcePath: s, trackIndex: 0, outSec: 4, hasAudio: false }),
+      makeClip({ sourcePath: music, type: 'audio', trackIndex: 1, startSec: 1, outSec: 3, codec: 'aac', width: 0, height: 0 }),
+    ];
+    const build = buildArgs({ ...makeRequest(clips), outPath: out }, 'libx264');
+    const { r } = runBuild(build, out);
+    assertSuccess(r, out, 'silent video + music');
+    assert.equal(audioStreamCount(out), 1, 'the music reaches the output');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -10,6 +10,14 @@ const isGif = (c) => /\.gif$/i.test(c.sourcePath || '');
 // A speed-keyframed clip: video is time-remapped via setpts, and on export (S1) its audio is
 // dropped (the music track carries it). Centralized so every path mutes/branches identically.
 const hasSpeedKf = (c) => !!(c.keyframes && c.keyframes.speed && c.keyframes.speed.length);
+// Does this clip put sound into the mix? A source recorded without an audio stream
+// (capture with sound off, screen recording, silent download) has no `[N:a]` to read,
+// and one dangling `[N:a]` makes ffmpeg reject the whole graph before the first frame:
+// "Stream specifier ':a' ... matches no streams" → "Error binding filtergraph
+// inputs/outputs: Invalid argument". The preview plays such a clip silently; so does the
+// export. hasAudio missing (a request from before the field existed) still counts as sound.
+const contributesAudio = (c) =>
+  c.type !== 'image' && !c.muted && c.hasAudio !== false && !hasSpeedKf(c);   // speed ramp: S1, the music track carries it
 
 // Input args for an image/gif clip held on the timeline for effDur seconds.
 // Animated GIFs must loop via -stream_loop (the gif demuxer rejects -loop);
@@ -361,11 +369,10 @@ function buildClipVideoChain(c, inputIdx, { W, H }, { startSec = 0, fps = 0 } = 
 
 /**
  * Build audio filter chain for a single clip (atrim+asetpts+atempo+volume), no adelay.
- * Returns chain string, or null if clip has no audio (image or muted).
+ * Returns chain string, or null if clip adds no sound (see contributesAudio).
  */
 function buildClipAudioChain(c, inputIdx) {
-  if (c.type === 'image' || c.muted) return null;
-  if (hasSpeedKf(c)) return null; // S1: ramp audio carried by music track
+  if (!contributesAudio(c)) return null;
   const speed = c.speed || 1;
   const vol = c.volume || 1;
   let chain = `[${inputIdx}:a]${audioTrim(c)},asetpts=PTS-STARTPTS`;
@@ -809,8 +816,7 @@ function buildCompositeFilters(clips, { W, H }, { audio = true, fps = 30, decode
     for (let i = 0; i < clips.length; i++) {
       const c = clips[i];
       if (inRun.has(c)) continue; // run clips already handled above
-      if (c.type === 'image' || c.muted) continue;
-      if (hasSpeedKf(c)) continue; // S1: ramp audio carried by music track
+      if (!contributesAudio(c)) continue;
 
       const START = c.startSec;
       const speed = c.speed || 1;

@@ -1302,3 +1302,29 @@ test('audio export applies volume keyframes', () => {
   const args = buildArgs(req, 'libx264').args;
   assert.match(args[args.indexOf('-filter_complex') + 1], /volume='/);
 });
+
+// A source without an audio stream has no `[N:a]`; asking for it makes ffmpeg reject the
+// whole graph ("Error binding filtergraph inputs/outputs: Invalid argument"). The real
+// ffmpeg runs live in export-integration.test.js — this guards the graph without a binary.
+test('buildArgs: a source with no audio stream is never asked for [N:a]', () => {
+  const silent = makeClip({ sourcePath: 's.mp4', hasAudio: false, startSec: 0 });
+  const sound = makeClip({ sourcePath: 'a.mp4', startSec: 5 });
+  const run = makeClip({ sourcePath: 'r.mp4', hasAudio: false, startSec: 10, transitionIn: { type: 'fade', durationSec: 0.5 } });
+  const b = buildArgs(makeRequest([silent, sound, run]), 'libx264');
+  const fc = b.args[b.args.indexOf('-filter_complex') + 1];
+  assert.doesNotMatch(fc, /\[0:a\]/, 'silent standalone clip');
+  assert.doesNotMatch(fc, /\[2:a\]/, 'silent clip inside a transition run');
+  assert.match(fc, /\[1:a\]/, 'the clip with sound is still mixed');
+  assert.ok(b.args.includes('[aout]'));
+
+  const alone = buildArgs(makeRequest([makeClip({ hasAudio: false, outSec: 4, durationSec: 5 })]), 'libx264');
+  assert.ok(alone.args.includes('-an'), 'no sound anywhere → no audio stream');
+  assert.ok(!alone.args.includes('[aout]'));
+});
+
+test('buildArgs: a clip whose hasAudio is unknown (older request) still contributes audio', () => {
+  const c = makeClip({ outSec: 4, durationSec: 5 });
+  delete c.hasAudio;
+  const b = buildArgs(makeRequest([c]), 'libx264');
+  assert.match(b.args[b.args.indexOf('-filter_complex') + 1], /\[0:a\]/);
+});
